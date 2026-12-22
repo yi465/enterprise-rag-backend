@@ -1,0 +1,100 @@
+import hashlib
+import uuid
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.db import get_db
+from app.models import Chunk, Document
+from app.schemas import DocumentOut
+from app.services.chunker import split_text
+from app.services.embedding import embed_texts
+from app.services.parser import parse_file
+
+router = APIRouter(tags=["documents"])
+
+
+@router.post("/documents", response_model=DocumentOut)
+async def upload_document(
+    file: UploadFile = File(...),
+    chunk_size: int = Form(default=settings.chunk_size),
+    chunk_overlap: int = Form(default=settings.chunk_overlap),
+    db: Session = Depends(get_db),
+):
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="空文件")
+
+    try:
+        text = parse_file(file.filename or "", data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if not text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="解析后没有文本（可能是扫描版 PDF，需要 OCR）",
+        )
+
+    try:
+        pieces = split_text(text, chunk_size, chunk_overlap)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    try:
+        vectors = embed_texts(pieces)
+    except Exception as e:  # 网络/Key/额度等问题，统一回 502，不把内部细节抛给前端
+        raise HTTPException(status_code=502, detail=f"向量化失败: {type(e).__name__}")
+
+    if vectors and len(vectors[0]) != settings.embedding_dim:
+        raise HTTPException(
+            status_code=500,
+            detail=f"向量维度不匹配：期望 {settings.embedding_dim}，实际 {len(vectors[0])}",
+        )
+
+    doc = Document(
+        id=str(uuid.uuid4()),
+        filename=file.filename or "unknown",
+        sha256=hashlib.sha256(data).hexdigest(),
+        size=len(data),
+        chunk_count=len(pieces),
+    )
+    db.add(doc)
+    db.flush()
+    db.add_all(
+        Chunk(
+            document_id=doc.id,
+            chunk_index=i,
+            content=content,
+            embedding=vector,
+        )
+        for i, (content, vector) in enumerate(zip(pieces, vectors))
+    )
+    db.commit()
+    db.refresh(doc)
+    return doc
+
+
+@router.get("/documents/{document_id}", response_model=DocumentOut)
+def get_document(document_id: str, db: Session = Depends(get_db)):
+    doc = db.get(Document, document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    return doc
+
+
+@router.get("/documents", response_model=list[DocumentOut])
+def list_documents(db: Session = Depends(get_db)):
+    return db.execute(select(Document).order_by(Document.created_at.desc())).scalars().all()
+
+
+@router.delete("/documents/{document_id}")
+def delete_document(document_id: str, db: Session = Depends(get_db)):
+    doc = db.get(Document, document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    db.delete(doc)
+    db.commit()
+    return {"deleted": document_id}

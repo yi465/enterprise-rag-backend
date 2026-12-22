@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+sqlalchemy>=2.0
+psycopg[binary]
+pgvector
+pydantic-settings
+openai
+redis
+pypdf
+python-docx
+python-multipart
+pytest
+httpx

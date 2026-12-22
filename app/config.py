@@ -1,0 +1,33 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # 对话模型（DeepSeek）
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-flash"
+
+    # 向量模型（百炼）
+    embedding_api_key: str = ""
+    embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    embedding_model: str = "qwen3.7-text-embedding"
+    embedding_dim: int = 1024
+
+    # 数据库 / Redis
+    database_url: str = "postgresql+psycopg://rag:rag@postgres:5432/rag"
+    redis_url: str = "redis://redis:6379/0"
+
+    # RAG 参数
+    chunk_size: int = 500
+    chunk_overlap: int = 80
+    top_k: int = 5
+    min_score: float = 0.35
+    llm_timeout_seconds: float = 20
+    agent_min_score: float = 0.45
+    cache_ttl_seconds: int = 300
+    prompt_version: str = "v2"
+
+
+settings = Settings()

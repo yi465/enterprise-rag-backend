@@ -1,0 +1,20 @@
+{"id": "q01", "question": "一线城市出差住宿标准是多少？", "expected_doc": "travel_policy.md", "required_keywords": ["500"], "answerable": true}
+{"id": "q02", "question": "二线城市出差住宿标准是多少？", "expected_doc": "travel_policy.md", "required_keywords": ["350"], "answerable": true}
+{"id": "q03", "question": "出差期间每天的餐费补贴是多少？", "expected_doc": "travel_policy.md", "required_keywords": ["100"], "answerable": true}
+{"id": "q04", "question": "出差结束后多少个工作日内要提交报销？", "expected_doc": "travel_policy.md", "required_keywords": ["15"], "answerable": true}
+{"id": "q05", "question": "入职满 3 年的员工每年有几天年假？", "expected_doc": "leave_policy.md", "required_keywords": ["5"], "answerable": true}
+{"id": "q06", "question": "连续请病假几天及以上需要提供二级及以上医院病假单？", "expected_doc": "leave_policy.md", "required_keywords": ["3"], "answerable": true}
+{"id": "q07", "question": "请事假需要至少提前几个工作日申请？", "expected_doc": "leave_policy.md", "required_keywords": ["1"], "answerable": true}
+{"id": "q08", "question": "连续请假 3 天及以上须报谁审批？", "expected_doc": "leave_policy.md", "required_keywords": ["部门负责人"], "answerable": true}
+{"id": "q09", "question": "密码长度不得少于多少位？", "expected_doc": "info_security_policy.md", "required_keywords": ["12"], "answerable": true}
+{"id": "q10", "question": "密码须多久更换一次？", "expected_doc": "info_security_policy.md", "required_keywords": ["90"], "answerable": true}
+{"id": "q11", "question": "公司数据分为哪几个级别？", "expected_doc": "info_security_policy.md", "required_keywords": ["机密"], "answerable": true}
+{"id": "q12", "question": "紧急故障 IT 应在多少分钟内响应？", "expected_doc": "it_support_policy.md", "required_keywords": ["30"], "answerable": true}
+{"id": "q13", "question": "新员工账号在收到完整资料后几个工作日内开通？", "expected_doc": "it_support_policy.md", "required_keywords": ["1"], "answerable": true}
+{"id": "q14", "question": "笔记本电脑每几年更换一次？", "expected_doc": "it_support_policy.md", "required_keywords": ["3"], "answerable": true}
+{"id": "q15", "question": "忘记打卡每月最多补卡几次？", "expected_doc": "employee_handbook.md", "required_keywords": ["3"], "answerable": true}
+{"id": "q16", "question": "新员工试用期一般为几个月？", "expected_doc": "employee_handbook.md", "required_keywords": ["3"], "answerable": true}
+{"id": "q17", "question": "入职当天须携带哪些证件？", "expected_doc": "onboarding_guide.md", "required_keywords": ["身份证"], "answerable": true}
+{"id": "q18", "question": "转正申请须在试用期结束前多少个工作日发起？", "expected_doc": "onboarding_guide.md", "required_keywords": ["10"], "answerable": true}
+{"id": "q19", "question": "火星基地的年假怎么计算？", "expected_doc": null, "required_keywords": [], "answerable": false}
+{"id": "q20", "question": "公司年会抽奖一等奖是什么？", "expected_doc": null, "required_keywords": [], "answerable": false}
