@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://rag:rag@postgres:5432/rag"
     redis_url: str = "redis://redis:6379/0"
 
+    # 接口访问鉴权（演示用静态 key，生产应换成随机强 key）
+    api_key: str = "local-dev-key"
+    admin_api_key: str = "local-admin-key"
+
     # RAG 参数
     chunk_size: int = 500
     chunk_overlap: int = 80

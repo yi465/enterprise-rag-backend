@@ -9,11 +9,12 @@ from app.config import settings
 from app.db import get_db
 from app.models import Chunk, Document
 from app.schemas import DocumentOut
+from app.security import require_admin_key, require_api_key
 from app.services.chunker import split_text
 from app.services.embedding import embed_texts
 from app.services.parser import parse_file
 
-router = APIRouter(tags=["documents"])
+router = APIRouter(tags=["documents"], dependencies=[Depends(require_api_key)])
 
 
 @router.post("/documents", response_model=DocumentOut)
@@ -26,6 +27,12 @@ async def upload_document(
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="空文件")
+
+    # 幂等：同一文件（SHA-256 相同）已经入库过 → 直接返回已有文档，不再解析/向量化
+    digest = hashlib.sha256(data).hexdigest()
+    existing = db.execute(select(Document).where(Document.sha256 == digest)).scalars().first()
+    if existing is not None:
+        return existing
 
     try:
         text = parse_file(file.filename or "", data)
@@ -57,7 +64,7 @@ async def upload_document(
     doc = Document(
         id=str(uuid.uuid4()),
         filename=file.filename or "unknown",
-        sha256=hashlib.sha256(data).hexdigest(),
+        sha256=digest,
         size=len(data),
         chunk_count=len(pieces),
     )
@@ -91,7 +98,11 @@ def list_documents(db: Session = Depends(get_db)):
 
 
 @router.delete("/documents/{document_id}")
-def delete_document(document_id: str, db: Session = Depends(get_db)):
+def delete_document(
+    document_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(require_admin_key),
+):
     doc = db.get(Document, document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="文档不存在")

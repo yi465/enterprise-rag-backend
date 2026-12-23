@@ -4,11 +4,12 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_db
 from app.schemas import AskRequest
+from app.security import require_api_key
 from app.services.embedding import embed_query
 from app.services.rag import answer_question
 from app.services.vector_store import search_chunks
 
-router = APIRouter(tags=["qa"])
+router = APIRouter(tags=["qa"], dependencies=[Depends(require_api_key)])
 
 
 @router.post("/retrieve")

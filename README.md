@@ -9,11 +9,12 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 
 ## 功能
 
-1. **文档入库**：上传 PDF / Word / Markdown，抽文本 → 按可配置的 `chunk_size` / `overlap` 切块 → Embedding（百炼 `qwen3.7-text-embedding`，1024 维）→ 写入 pgvector。另有文档列表、查询、删除接口。
+1. **文档入库**：上传 PDF / Word / Markdown，抽文本 → 按可配置的 `chunk_size` / `overlap` 切块 → Embedding（百炼 `qwen3.7-text-embedding`，1024 维）→ 写入 pgvector。另有文档列表、查询、删除接口；**同一文件（按 SHA-256 指纹）重复上传会直接复用已有文档，不重复向量化**。
 2. **RAG 问答**：问题向量化 → 按余弦相似度取 TopK 片段（带相似度阈值）→ 编号 `[1][2]…` 拼进 Prompt → DeepSeek 生成答案并返回引用片段；资料不足时明确拒答。
 3. **超时重试与降级**：模型调用超时 20 秒、失败重试 2 次（0.5s / 1s 退避）；仍失败则返回检索到的资料并标记 `degraded: true`，不让接口报错崩掉。API Key 只保存在服务端 `.env`，不提交 git、不下发前端。
 4. **评测**：自建 6 份企业制度文档 + 20 条问答对（18 可答 + 2 拒答），脚本自动统计检索命中率 / 关键词命中率 / 拒答率 / 延迟 / Bad Case，并对 Prompt v1 / v2 做对比。
-5. **工程化**：Docker Compose 一键启动；pytest 单测与接口测试（mock 掉模型调用）；本 README。
+5. **接口鉴权（简单版）**：除 `/healthz` 外，接口需要请求头 `X-API-Key`。普通 key 可上传/查询/检索/问答；管理员 key 才能删除文档——缺少或错误的 key 返回 **401**，普通 key 删除返回 **403**。演示用 key 写在 `.env` 的 `API_KEY` / `ADMIN_API_KEY`，生产要换成随机强 key。
+6. **工程化**：Docker Compose 一键启动；pytest 单测与接口测试（mock 掉模型调用）；本 README。
 
 > 说明：原计划的“轻量 Agent（低置信度改写 Query）”和“Redis 缓存”属于可选加餐，当前版本未做，故文档/代码中不包含它们。
 
@@ -50,6 +51,7 @@ enterprise-rag-backend/
 │   ├── db.py / models.py / schemas.py
 │   ├── api/documents.py        # 上传、列表、查询、删除
 │   ├── api/qa.py               # /retrieve、/qa/ask
+│   ├── security.py             # API Key 鉴权依赖（401/403）
 │   └── services/
 │       ├── parser.py           # PDF/Word/Markdown → 文本
 │       ├── chunker.py          # 按 chunk_size/overlap 切块
@@ -76,6 +78,8 @@ enterprise-rag-backend/
 ```bash
 DEEPSEEK_API_KEY=sk-...
 EMBEDDING_API_KEY=sk-...
+API_KEY=local-dev-key        # 普通请求 key（演示用）
+ADMIN_API_KEY=local-admin-key  # 管理员 key（删除文档用）
 ```
 
 2. 启动（API + PostgreSQL/pgvector）：
@@ -91,14 +95,14 @@ curl.exe http://localhost:8000/healthz          # {"status":"ok"}
 3. 上传评测文档（在项目目录下执行）：
 
 ```powershell
-foreach ($f in "travel_policy.md","leave_policy.md","info_security_policy.md","it_support_policy.md","employee_handbook.md","onboarding_guide.md") { curl.exe -s -X POST "http://localhost:8000/api/v1/documents" -F "file=@eval/docs/$f" }
+foreach ($f in "travel_policy.md","leave_policy.md","info_security_policy.md","it_support_policy.md","employee_handbook.md","onboarding_guide.md") { curl.exe -s -X POST "http://localhost:8000/api/v1/documents" -H "X-API-Key: local-dev-key" -F "file=@eval/docs/$f" }
 ```
 
 4. 提问：
 
 ```powershell
-curl.exe -X POST "http://localhost:8000/api/v1/retrieve" -H "Content-Type: application/json" --data-binary "@eval/ask_travel.json"
-curl.exe -X POST "http://localhost:8000/api/v1/qa/ask" -H "Content-Type: application/json" --data-binary "@eval/ask_travel.json"
+curl.exe -X POST "http://localhost:8000/api/v1/retrieve" -H "Content-Type: application/json" -H "X-API-Key: local-dev-key" --data-binary "@eval/ask_travel.json"
+curl.exe -X POST "http://localhost:8000/api/v1/qa/ask" -H "Content-Type: application/json" -H "X-API-Key: local-dev-key" --data-binary "@eval/ask_travel.json"
 ```
 
 ## API
@@ -112,6 +116,16 @@ curl.exe -X POST "http://localhost:8000/api/v1/qa/ask" -H "Content-Type: applica
 | DELETE | `/api/v1/documents/{id}` | 删除文档（级联删除 chunks） |
 | POST | `/api/v1/retrieve` | 只检索不生成：`{question, top_k?, min_score?}` → `{hits: [...]}`（调试/评测用） |
 | POST | `/api/v1/qa/ask` | 问答：`{question, top_k?, min_score?}` → `{answer, citations, degraded, reason}` |
+
+> 除 `/healthz` 外，以上接口都需要请求头 `X-API-Key`（`API_KEY` 或 `ADMIN_API_KEY`）；`DELETE /documents/{id}` 只接受 `ADMIN_API_KEY`：缺/错 key → **401**，普通 key 删除 → **403**。
+
+```powershell
+# 不带 key → 401
+curl.exe -X POST "http://localhost:8000/api/v1/retrieve" -H "Content-Type: application/json" --data-binary "@eval/ask_travel.json"
+# 普通 key 删除 → 403；管理员 key 删除 → 200
+curl.exe -X DELETE "http://localhost:8000/api/v1/documents/<id>" -H "X-API-Key: local-dev-key"
+curl.exe -X DELETE "http://localhost:8000/api/v1/documents/<id>" -H "X-API-Key: local-admin-key"
+```
 
 `/api/v1/qa/ask` 返回示例：
 
@@ -172,12 +186,12 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q
+docker compose exec api pytest -q    # 预期 13 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）
 - `tests/test_rag.py`：mock 掉 embedding / 检索 / 大模型，测拒答、引用、降级
-- `tests/test_api.py`：健康检查、空问题 400、问答接口、上传→查询→删除（上传用 mock embedding，数据库用真实 pgvector）
+- `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
 
 ## 主要设计取舍
 
@@ -186,12 +200,13 @@ docker compose exec api pytest -q
 - **检索**：余弦距离 `<=>` 排序，`score = 1 - 距离`，先取 TopK 再按阈值过滤；
 - **引用**：把检索片段编号拼进 Prompt，要求 `[n]` 引用，返回的 `citations` 与编号顺序一一对应；
 - **降级**：模型超时/失败不抛 500，返回检索片段 + `degraded: true`；无命中直接拒答不调模型（省 token、避免幻觉）；
-- **Key 安全**：`.env` + `.gitignore`；`/healthz`、文档管理、评测都在服务端；前端只拿到答案和引用。
+- **Key 安全**：`.env` + `.gitignore`；`/healthz`、文档管理、评测都在服务端；前端只拿到答案和引用；
+- **幂等与鉴权**：上传前用文件 SHA-256 查重，同内容再传直接返回已有文档；接口用 `X-API-Key` 区分普通/管理员权限（401 未认证 vs 403 无权限）。
 
 ## 局限与可改进
 
 - 评测集小（20 条、答案都能单块命中），下一步加“跨文档/需要多块拼接/近义问法”的题；
 - 未做 Rerank / 混合检索；阈值 0.35 偏松；
-- 文档重复上传未做幂等（同一文件多次上传会重复入库）；
-- 未做鉴权/限流；单进程同步调用，高并发下可改异步或加 worker；
+- 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；未做限流；单进程同步调用，高并发下可改异步或加 worker；
+- 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；
 - 未做向量索引（数据量小用顺序扫描）；数据量大后可加 HNSW / IVFFlat。
