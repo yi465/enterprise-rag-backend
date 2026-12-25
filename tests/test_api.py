@@ -130,3 +130,29 @@ def test_ask_invalid_engine_422():
         headers=USER_HEADERS,
     )
     assert r.status_code == 422
+
+
+def test_ask_agent_engine(monkeypatch):
+    # 把 Agent 版问答函数换成假的，只验证路由是否把请求交给它
+    monkeypatch.setattr(
+        qa_api,
+        "answer_question_agent",
+        lambda db, q, top_k=None, min_score=None: {
+            "answer": "Agent 答案 [1]",
+            "citations": [],
+            "degraded": False,
+            "reason": "ok",
+            "engine": "agent",
+            "steps": 2,
+            "tool_calls": [{"step": 1, "name": "search_docs", "args": {"query": "x"}}],
+        },
+    )
+    r = client.post(
+        "/api/v1/qa/ask",
+        json={"question": "测试问题", "engine": "agent"},
+        headers=USER_HEADERS,
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["engine"] == "agent"
+    assert body["steps"] == 2

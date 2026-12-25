@@ -10,7 +10,7 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 ## 功能
 
 1. **文档入库**：上传 PDF / Word / Markdown，抽文本 → 按可配置的 `chunk_size` / `overlap` 切块 → Embedding（百炼 `qwen3.7-text-embedding`，1024 维）→ 写入 pgvector。另有文档列表、查询、删除接口；**同一文件（按 SHA-256 指纹）重复上传会直接复用已有文档，不重复向量化**。
-2. **RAG 问答**：问题向量化 → 按余弦相似度取 TopK 片段（带相似度阈值）→ 编号 `[1][2]…` 拼进 Prompt → DeepSeek 生成答案并返回引用片段；资料不足时明确拒答。另提供 **LangChain 版问答链**（`engine: "langchain"`）：`ChatPromptTemplate → ChatOpenAI → StrOutputParser`（LCEL），检索复用同一套 pgvector。
+2. **RAG 问答**：问题向量化 → 按余弦相似度取 TopK 片段（带相似度阈值）→ 编号 `[1][2]…` 拼进 Prompt → DeepSeek 生成答案并返回引用片段；资料不足时明确拒答。另提供 **LangChain 版问答链**（`engine: "langchain"`）：`ChatPromptTemplate → ChatOpenAI → StrOutputParser`（LCEL），检索复用同一套 pgvector；以及 **LangChain Tool Calling Agent**（`engine: "agent"`）：模型自己决定调用 `search_docs` 工具，最多 3 步、失败降级，并返回 `steps`/`tool_calls` 便于观察。
 3. **超时重试与降级**：模型调用超时 20 秒、失败重试 2 次（0.5s / 1s 退避）；仍失败则返回检索到的资料并标记 `degraded: true`，不让接口报错崩掉。API Key 只保存在服务端 `.env`，不提交 git、不下发前端。
 4. **评测**：自建 6 份企业制度文档 + 20 条问答对（18 可答 + 2 拒答），脚本自动统计检索命中率 / 关键词命中率 / 拒答率 / 延迟 / Bad Case，并对 Prompt v1 / v2 做对比。
 5. **接口鉴权（简单版）**：除 `/healthz` 外，接口需要请求头 `X-API-Key`。普通 key 可上传/查询/检索/问答；管理员 key 才能删除文档——缺少或错误的 key 返回 **401**，普通 key 删除返回 **403**。演示用 key 写在 `.env` 的 `API_KEY` / `ADMIN_API_KEY`，生产要换成随机强 key。
@@ -60,6 +60,7 @@ enterprise-rag-backend/
 │       ├── llm.py              # DeepSeek 调用（超时/重试）
 │       ├── rag.py              # 原生 SDK 版 Prompt 组装 + 问答 + 降级
 │       ├── langchain_rag.py    # LangChain LCEL 版问答链（engine=langchain）
+│       ├── langchain_agent.py  # LangChain Tool Calling Agent（engine=agent，最多 3 步）
 ├── scripts/eval.py             # 离线评测
 ├── scripts/langchain_demo.py   # LangChain 最小示例（逐行注释）
 ├── scripts/load_test.py        # 轻量压测骨架（asyncio + httpx）
@@ -119,7 +120,7 @@ curl.exe -X POST "http://localhost:8000/api/v1/qa/ask" -H "Content-Type: applica
 | GET | `/api/v1/documents/{id}` | 单个文档信息 |
 | DELETE | `/api/v1/documents/{id}` | 删除文档（级联删除 chunks） |
 | POST | `/api/v1/retrieve` | 只检索不生成：`{question, top_k?, min_score?}` → `{hits: [...]}`（调试/评测用） |
-| POST | `/api/v1/qa/ask` | 问答：`{question, top_k?, min_score?, engine?}` → `{answer, citations, degraded, reason, engine}`；`engine` 默认 `native`（原生 SDK），可传 `langchain` |
+| POST | `/api/v1/qa/ask` | 问答：`{question, top_k?, min_score?, engine?}` → `{answer, citations, degraded, reason, engine}`；`engine` 默认 `native`（原生 SDK），可传 `langchain`（LCEL 链）或 `agent`（工具调用 Agent，多返回 `steps`、`tool_calls`） |
 
 > 除 `/healthz` 外，以上接口都需要请求头 `X-API-Key`（`API_KEY` 或 `ADMIN_API_KEY`）；`DELETE /documents/{id}` 只接受 `ADMIN_API_KEY`：缺/错 key → **401**，普通 key 删除 → **403**。
 
@@ -190,13 +191,14 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 18 passed
+docker compose exec api pytest -q    # 预期 23 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）
 - `tests/test_rag.py`：mock 掉 embedding / 检索 / 大模型，测拒答、引用、降级
 - `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、LangChain engine 路由、非法 engine 422、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
 - `tests/test_langchain_rag.py`：LangChain 链的拒答 / 正常回答（假模型）/ 模型失败降级
+- `tests/test_langchain_agent.py`：Agent 调工具后回答 / 不调工具拒答 / 超步数降级 / 模型失败降级（假模型）
 
 ## 主要设计取舍
 
@@ -207,12 +209,13 @@ docker compose exec api pytest -q    # 预期 18 passed
 - **降级**：模型超时/失败不抛 500，返回检索片段 + `degraded: true`；无命中直接拒答不调模型（省 token、避免幻觉）；
 - **Key 安全**：`.env` + `.gitignore`；`/healthz`、文档管理、评测都在服务端；前端只拿到答案和引用；
 - **幂等与鉴权**：上传前用文件 SHA-256 查重，同内容再传直接返回已有文档；接口用 `X-API-Key` 区分普通/管理员权限（401 未认证 vs 403 无权限）；
-- **双引擎**：主链路仍用原生 SDK（透明、可控）；另加 LangChain LCEL 版问答链（`engine=langchain`）用于对比和学习，检索仍复用自研 `search_chunks`，没有把现有数据迁移到 LangChain 的 PGVector collection。
+- **三引擎**：主链路仍用原生 SDK（透明、可控）；另加 LangChain LCEL 版（`engine=langchain`）与 LangChain Tool Calling Agent 版（`engine=agent`）用于对比和学习，检索都复用自研 `search_chunks`，没有迁移到 LangChain 的 PGVector collection；Agent 最多 3 步（`MAX_STEPS=3`），模型没调工具就按拒答处理，超步数降级。
 
 ## 局限与可改进
 
 - 评测集小（20 条、答案都能单块命中），下一步加“跨文档/需要多块拼接/近义问法”的题；
 - 未做 Rerank / 混合检索；阈值 0.35 偏松；
 - 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；未做限流；单进程同步调用，高并发下可改异步或加 worker；
+- Agent 目前是单工具（`search_docs`）、无多轮会话状态、无 LangGraph 持久化，仅用于单问；实测一个问题可能触发 1~2 次工具调用（citations 变多、token 更贵）；
 - 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；
 - 未做向量索引（数据量小用顺序扫描）；数据量大后可加 HNSW / IVFFlat。

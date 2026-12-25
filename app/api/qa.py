@@ -6,6 +6,7 @@ from app.db import get_db
 from app.schemas import AskRequest
 from app.security import require_api_key
 from app.services.embedding import embed_query
+from app.services.langchain_agent import answer_question_agent
 from app.services.langchain_rag import answer_question_langchain
 from app.services.rag import answer_question
 from app.services.vector_store import search_chunks
@@ -44,6 +45,8 @@ def qa_ask(body: AskRequest, db: Session = Depends(get_db)):
     try:
         if body.engine == "langchain":
             return answer_question_langchain(db, question, body.top_k, body.min_score)
+        if body.engine == "agent":
+            return answer_question_agent(db, question, body.top_k, body.min_score)
         result = answer_question(db, question, body.top_k, body.min_score)
         result.setdefault("engine", "native")
         return result
