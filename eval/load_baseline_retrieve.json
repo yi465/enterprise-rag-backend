@@ -1,0 +1,15 @@
+{
+  "endpoint": "/api/v1/retrieve",
+  "users": 20,
+  "duration_s": 60.4,
+  "requests": 2168,
+  "qps": 35.87,
+  "ok_codes": {
+    "200": 2168
+  },
+  "errors": {},
+  "p50_ms": 474.5,
+  "p95_ms": 746.1,
+  "p99_ms": 985.6,
+  "avg_ms": 488.4
+}

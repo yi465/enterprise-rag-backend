@@ -12,7 +12,7 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 1. **文档入库**：上传 PDF / Word / Markdown，抽文本 → 按可配置的 `chunk_size` / `overlap` 切块 → Embedding（百炼 `qwen3.7-text-embedding`，1024 维）→ 写入 pgvector。另有文档列表、查询、删除接口；**同一文件（按 SHA-256 指纹）重复上传会直接复用已有文档，不重复向量化**。
 2. **RAG 问答**：问题向量化 → 按余弦相似度取 TopK 片段（带相似度阈值）→ 编号 `[1][2]…` 拼进 Prompt → DeepSeek 生成答案并返回引用片段；资料不足时明确拒答。另提供 **LangChain 版问答链**（`engine: "langchain"`）：`ChatPromptTemplate → ChatOpenAI → StrOutputParser`（LCEL），检索复用同一套 pgvector；以及 **LangChain Tool Calling Agent**（`engine: "agent"`）：模型自己决定调用 `search_docs` 工具，最多 3 步、失败降级，并返回 `steps`/`tool_calls` 便于观察。
 3. **超时重试与降级**：模型调用超时 20 秒、失败重试 2 次（0.5s / 1s 退避）；仍失败则返回检索到的资料并标记 `degraded: true`，不让接口报错崩掉。API Key 只保存在服务端 `.env`，不提交 git、不下发前端。
-4. **评测**：自建 6 份企业制度文档 + 20 条问答对（18 可答 + 2 拒答），脚本自动统计检索命中率 / 关键词命中率 / 拒答率 / 延迟 / Bad Case，并对 Prompt v1 / v2 做对比。
+4. **评测**：自建 6 份企业制度文档 + 20 条问答对（18 可答 + 2 拒答），脚本自动统计检索命中率 / 关键词命中率 / 拒答率 / 延迟 / Bad Case，并对 Prompt v1 / v2 做对比；并扩到 300 份合成文档 / 300 条评测做中规模评测与压测基线。
 5. **接口鉴权（简单版）**：除 `/healthz` 外，接口需要请求头 `X-API-Key`。普通 key 可上传/查询/检索/问答；管理员 key 才能删除文档——缺少或错误的 key 返回 **401**，普通 key 删除返回 **403**。演示用 key 写在 `.env` 的 `API_KEY` / `ADMIN_API_KEY`，生产要换成随机强 key。
 6. **工程化**：Docker Compose 一键启动；pytest 单测与接口测试（mock 掉模型调用）；本 README。
 
@@ -63,8 +63,9 @@ enterprise-rag-backend/
 │       ├── langchain_agent.py  # LangChain Tool Calling Agent（engine=agent，最多 3 步）
 ├── scripts/eval.py             # 离线评测
 ├── scripts/langchain_demo.py   # LangChain 最小示例（逐行注释）
-├── scripts/load_test.py        # 轻量压测骨架（asyncio + httpx）
-├── scripts/gen_synthetic_docs.py / gen_eval_ext.py  # 扩数据/扩评测骨架
+├── scripts/load_test.py        # 轻量压测（asyncio + httpx）
+├── scripts/gen_synthetic_docs.py / gen_eval_ext.py / synth_spec.py  # 合成文档/评测生成（300 文档/300 题）
+├── scripts/upload_docs.py      # 批量上传（--wipe 先清旧文档）
 ├── eval/docs/                  # 6 份自编企业制度文档
 ├── eval/qa_dataset.jsonl       # 20 条评测问答
 ├── tests/                      # pytest
@@ -188,6 +189,31 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 
 **排错记录（真实发生）**：第一次评测 20 条全部 `no_hit`（0 命中），先怀疑向量/阈值，随后查库发现 `documents` 是空的——删旧数据后上传步骤没成功。重新上传 6 份文档后恢复 18/18 命中。经验：**看指标异常时先确认数据在不在，再调参数/模型**。
 
+### 中规模扩容与压测基线（2026-12-25）
+
+**数据**：`scripts/gen_synthetic_docs.py --entities 50` 从 6 份基础制度派生 **50 个分公司/中心版本 × 6 制度 = 300 份文档**（每份 4 个不同数字事实、平均 889 字、末尾附通用附则/FAQ）；切块后 **900 chunks / 900 个 1024 维向量**。`scripts/gen_eval_ext.py` 生成 **300 条评测题**：simple 150 / complex 60 / multihop 30 / long_context 20 / no_answer 40（260 可答 + 40 拒答），带 expected_doc、required_keywords 并自动校验 ground truth。合成数据本地生成、不入 git。
+
+**评测**（native + Prompt v2，报告 `eval/report_medium_v2.json`）：
+
+| 指标 | 结果 |
+|---|---|
+| 检索命中率（260 条可答） | **96.9%**（252/260） |
+| 关键词命中率 | **89.2%** |
+| 拒答率（40 条无答案） | **100%**（40/40） |
+| Bad Case | 35 条：hit 未命中 8 + 命中但关键词失败 27（其中 28 条回答是“无法回答”） |
+| 平均延迟 | 1273.4 ms |
+
+**Bad Case 分析**：50 个版本的制度正文几乎一样、只有数字不同，向量检索很难区分具体分公司；检索常召回“别的分公司版本”，模型看到多个冲突数字后要么按错版本作答、要么直接说资料不足。下一步方向：把实体/标题写进每个 chunk、按实体做 metadata 过滤、混合检索/Rerank、调阈值。
+
+**压测基线**（`scripts/load_test.py`，未加缓存/限流，报告 `eval/load_baseline_*.json`）：
+
+| 场景 | 请求/时长 | QPS | P50 | P95 | P99 | 状态 |
+|---|---|---|---|---|---|---|
+| `/retrieve` 20 用户，60s，爬坡 15s | 2168 / 60.4s | 35.9 | 474.5ms | 746.1ms | 985.6ms | 全部 200，0 错误 |
+| `/qa/ask` 3 用户，30s，爬坡 10s | 40 / 32.5s | 1.23 | 2012ms | 3099ms | 5172ms | 全部 200，0 错误 |
+
+压测时容器资源：api CPU ≤15%、内存约 166MB；postgres CPU 峰值约 25%、内存约 68MB。**本地 CPU/DB 远未打满，延迟主要来自外部 embedding / DeepSeek 调用** → 高并发优化优先做查询缓存、限流 429、并发控制，而不是先加机器。
+
 ## 测试
 
 ```powershell
@@ -213,9 +239,10 @@ docker compose exec api pytest -q    # 预期 23 passed
 
 ## 局限与可改进
 
-- 评测集小（20 条、答案都能单块命中），下一步加“跨文档/需要多块拼接/近义问法”的题；
-- 未做 Rerank / 混合检索；阈值 0.35 偏松；
-- 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；未做限流；单进程同步调用，高并发下可改异步或加 worker；
+- 中规模 300 文档 / 300 题实测：hit 96.9%、keyword 89.2%、拒答 100%，35 条 Bad Case 主要来自“50 个分公司版本只差数字、检索命中错版本 / 模型看到冲突数字后拒答”；下一步做 chunk 带标题/实体、metadata 过滤、混合检索/Rerank；
+- 阈值 0.35 偏松（拒答题仍会召回片段，靠 Prompt 兜住）；未做 Rerank / 混合检索；
+- 未做缓存/限流/队列（压测基线：`/retrieve` P95 746ms、QPS 35.9；`/qa/ask` P95 3099ms；本地 CPU/DB 未打满，瓶颈在上游 API）；高并发优化（Redis 缓存、429 限流、异步/并发控制）是下一步；
+- 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；单进程同步调用；
 - Agent 目前是单工具（`search_docs`）、无多轮会话状态、无 LangGraph 持久化，仅用于单问；实测一个问题可能触发 1~2 次工具调用（citations 变多、token 更贵）；
 - 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；
-- 未做向量索引（数据量小用顺序扫描）；数据量大后可加 HNSW / IVFFlat。
+- 900 chunks 仍是顺序扫描；更大数据量可加 HNSW / IVFFlat。

@@ -1,0 +1,15 @@
+{
+  "endpoint": "/api/v1/qa/ask",
+  "users": 3,
+  "duration_s": 32.5,
+  "requests": 40,
+  "qps": 1.23,
+  "ok_codes": {
+    "200": 40
+  },
+  "errors": {},
+  "p50_ms": 2012.1,
+  "p95_ms": 3099.2,
+  "p99_ms": 5171.8,
+  "avg_ms": 2136.7
+}
