@@ -9,3 +9,8 @@ __pycache__/
 
 # 其他
 .DS_Store
+
+# 本地生成的数据/报告
+eval/docs_synth/
+eval/out_*.json
+eval/load_report_*.json

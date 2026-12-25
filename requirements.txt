@@ -11,3 +11,5 @@ python-docx
 python-multipart
 pytest
 httpx
+langchain-openai
+langchain-core

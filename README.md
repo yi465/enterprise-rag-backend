@@ -4,13 +4,13 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 
 一个**个人项目**：用 Python/FastAPI 做的企业文档问答服务 —— 上传 PDF/Word/Markdown → 切块 → 向量化存入 pgvector → 提问时检索相关片段 → 让 DeepSeek 只根据这些片段回答并给出引用。
 
-- 技术栈：Python 3.12 · FastAPI · SQLAlchemy 2 · PostgreSQL + pgvector · OpenAI SDK（DeepSeek 对话 + 阿里云百炼 Embedding）· Docker Compose · pytest
+- 技术栈：Python 3.12 · FastAPI · SQLAlchemy 2 · PostgreSQL + pgvector · OpenAI SDK（DeepSeek 对话 + 阿里云百炼 Embedding）· LangChain（可选问答链）· Docker Compose · pytest
 - 目标岗位：AI 应用后端 / Python 后端实习生
 
 ## 功能
 
 1. **文档入库**：上传 PDF / Word / Markdown，抽文本 → 按可配置的 `chunk_size` / `overlap` 切块 → Embedding（百炼 `qwen3.7-text-embedding`，1024 维）→ 写入 pgvector。另有文档列表、查询、删除接口；**同一文件（按 SHA-256 指纹）重复上传会直接复用已有文档，不重复向量化**。
-2. **RAG 问答**：问题向量化 → 按余弦相似度取 TopK 片段（带相似度阈值）→ 编号 `[1][2]…` 拼进 Prompt → DeepSeek 生成答案并返回引用片段；资料不足时明确拒答。
+2. **RAG 问答**：问题向量化 → 按余弦相似度取 TopK 片段（带相似度阈值）→ 编号 `[1][2]…` 拼进 Prompt → DeepSeek 生成答案并返回引用片段；资料不足时明确拒答。另提供 **LangChain 版问答链**（`engine: "langchain"`）：`ChatPromptTemplate → ChatOpenAI → StrOutputParser`（LCEL），检索复用同一套 pgvector。
 3. **超时重试与降级**：模型调用超时 20 秒、失败重试 2 次（0.5s / 1s 退避）；仍失败则返回检索到的资料并标记 `degraded: true`，不让接口报错崩掉。API Key 只保存在服务端 `.env`，不提交 git、不下发前端。
 4. **评测**：自建 6 份企业制度文档 + 20 条问答对（18 可答 + 2 拒答），脚本自动统计检索命中率 / 关键词命中率 / 拒答率 / 延迟 / Bad Case，并对 Prompt v1 / v2 做对比。
 5. **接口鉴权（简单版）**：除 `/healthz` 外，接口需要请求头 `X-API-Key`。普通 key 可上传/查询/检索/问答；管理员 key 才能删除文档——缺少或错误的 key 返回 **401**，普通 key 删除返回 **403**。演示用 key 写在 `.env` 的 `API_KEY` / `ADMIN_API_KEY`，生产要换成随机强 key。
@@ -58,8 +58,12 @@ enterprise-rag-backend/
 │       ├── embedding.py        # 百炼 Embedding
 │       ├── vector_store.py     # pgvector 检索
 │       ├── llm.py              # DeepSeek 调用（超时/重试）
-│       └── rag.py              # Prompt 组装 + 问答 + 降级
+│       ├── rag.py              # 原生 SDK 版 Prompt 组装 + 问答 + 降级
+│       ├── langchain_rag.py    # LangChain LCEL 版问答链（engine=langchain）
 ├── scripts/eval.py             # 离线评测
+├── scripts/langchain_demo.py   # LangChain 最小示例（逐行注释）
+├── scripts/load_test.py        # 轻量压测骨架（asyncio + httpx）
+├── scripts/gen_synthetic_docs.py / gen_eval_ext.py  # 扩数据/扩评测骨架
 ├── eval/docs/                  # 6 份自编企业制度文档
 ├── eval/qa_dataset.jsonl       # 20 条评测问答
 ├── tests/                      # pytest
@@ -115,7 +119,7 @@ curl.exe -X POST "http://localhost:8000/api/v1/qa/ask" -H "Content-Type: applica
 | GET | `/api/v1/documents/{id}` | 单个文档信息 |
 | DELETE | `/api/v1/documents/{id}` | 删除文档（级联删除 chunks） |
 | POST | `/api/v1/retrieve` | 只检索不生成：`{question, top_k?, min_score?}` → `{hits: [...]}`（调试/评测用） |
-| POST | `/api/v1/qa/ask` | 问答：`{question, top_k?, min_score?}` → `{answer, citations, degraded, reason}` |
+| POST | `/api/v1/qa/ask` | 问答：`{question, top_k?, min_score?, engine?}` → `{answer, citations, degraded, reason, engine}`；`engine` 默认 `native`（原生 SDK），可传 `langchain` |
 
 > 除 `/healthz` 外，以上接口都需要请求头 `X-API-Key`（`API_KEY` 或 `ADMIN_API_KEY`）；`DELETE /documents/{id}` 只接受 `ADMIN_API_KEY`：缺/错 key → **401**，普通 key 删除 → **403**。
 
@@ -186,12 +190,13 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 13 passed
+docker compose exec api pytest -q    # 预期 18 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）
 - `tests/test_rag.py`：mock 掉 embedding / 检索 / 大模型，测拒答、引用、降级
-- `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
+- `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、LangChain engine 路由、非法 engine 422、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
+- `tests/test_langchain_rag.py`：LangChain 链的拒答 / 正常回答（假模型）/ 模型失败降级
 
 ## 主要设计取舍
 
@@ -201,7 +206,8 @@ docker compose exec api pytest -q    # 预期 13 passed
 - **引用**：把检索片段编号拼进 Prompt，要求 `[n]` 引用，返回的 `citations` 与编号顺序一一对应；
 - **降级**：模型超时/失败不抛 500，返回检索片段 + `degraded: true`；无命中直接拒答不调模型（省 token、避免幻觉）；
 - **Key 安全**：`.env` + `.gitignore`；`/healthz`、文档管理、评测都在服务端；前端只拿到答案和引用；
-- **幂等与鉴权**：上传前用文件 SHA-256 查重，同内容再传直接返回已有文档；接口用 `X-API-Key` 区分普通/管理员权限（401 未认证 vs 403 无权限）。
+- **幂等与鉴权**：上传前用文件 SHA-256 查重，同内容再传直接返回已有文档；接口用 `X-API-Key` 区分普通/管理员权限（401 未认证 vs 403 无权限）；
+- **双引擎**：主链路仍用原生 SDK（透明、可控）；另加 LangChain LCEL 版问答链（`engine=langchain`）用于对比和学习，检索仍复用自研 `search_chunks`，没有把现有数据迁移到 LangChain 的 PGVector collection。
 
 ## 局限与可改进
 

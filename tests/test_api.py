@@ -98,3 +98,35 @@ def test_upload_dedupe_and_delete_permissions(monkeypatch):
     # 管理员 key 删除 → 200
     assert client.delete(f"/api/v1/documents/{doc_id}", headers=ADMIN_HEADERS).status_code == 200
     assert client.get(f"/api/v1/documents/{doc_id}", headers=USER_HEADERS).status_code == 404
+
+
+def test_ask_langchain_engine(monkeypatch):
+    # 把 LangChain 版问答函数换成假的，只验证路由是否把请求交给它
+    monkeypatch.setattr(
+        qa_api,
+        "answer_question_langchain",
+        lambda db, q, top_k=None, min_score=None: {
+            "answer": "LC 答案 [1]",
+            "citations": [],
+            "degraded": False,
+            "reason": "ok",
+            "engine": "langchain",
+        },
+    )
+    r = client.post(
+        "/api/v1/qa/ask",
+        json={"question": "测试问题", "engine": "langchain"},
+        headers=USER_HEADERS,
+    )
+    assert r.status_code == 200
+    assert r.json()["engine"] == "langchain"
+    assert r.json()["answer"] == "LC 答案 [1]"
+
+
+def test_ask_invalid_engine_422():
+    r = client.post(
+        "/api/v1/qa/ask",
+        json={"question": "测试问题", "engine": "xxx"},
+        headers=USER_HEADERS,
+    )
+    assert r.status_code == 422
