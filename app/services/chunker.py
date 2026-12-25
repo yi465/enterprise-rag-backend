@@ -1,6 +1,28 @@
 """把长文本切成一段段（chunk），相邻段之间保留 overlap 个字避免把话切断。"""
 
 
+def extract_title(text: str, fallback: str = "") -> str:
+    """取文档第一行非空标题（去掉 markdown 的 # 号）；取不到就用文件名兜底。"""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line:
+            title = line.lstrip("#").strip()
+            return (title or fallback)[:80]
+    return fallback
+
+
+def add_chunk_headers(pieces: list[str], title: str) -> list[str]:
+    """给每个 chunk 加上【标题】头（用于 embedding 与存储）。
+
+    目的：同一制度有很多分公司版本、正文只差数字时，让每个 chunk 带上“哪个分公司”的信号，
+    向量检索和模型看到的上下文都能区分版本。
+    """
+    if not title:
+        return pieces
+    header = f"【{title}】\n"
+    return [header + p for p in pieces]
+
+
 def split_text(text: str, chunk_size: int = 500, overlap: int = 80) -> list[str]:
     text = (text or "").strip()
     if not text:

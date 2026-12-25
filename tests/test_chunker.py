@@ -1,6 +1,6 @@
 import pytest
 
-from app.services.chunker import split_text
+from app.services.chunker import add_chunk_headers, extract_title, split_text
 
 
 def test_empty_text():
@@ -27,3 +27,14 @@ def test_invalid_params():
         split_text("abc", chunk_size=10, overlap=10)
     with pytest.raises(ValueError):
         split_text("abc", chunk_size=0, overlap=0)
+
+
+def test_extract_title():
+    assert extract_title("# 天津分公司差旅报销制度\n\n内容", "a.md") == "天津分公司差旅报销制度"
+    assert extract_title("", "a.md") == "a.md"
+    assert extract_title("\n\n  正文", "a.md") == "正文"
+
+
+def test_add_chunk_headers():
+    assert add_chunk_headers(["a", "b"], "标题") == ["【标题】\na", "【标题】\nb"]
+    assert add_chunk_headers(["a"], "") == ["a"]

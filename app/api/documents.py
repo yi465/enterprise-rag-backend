@@ -10,7 +10,7 @@ from app.db import get_db
 from app.models import Chunk, Document
 from app.schemas import DocumentOut
 from app.security import require_admin_key, require_api_key
-from app.services.chunker import split_text
+from app.services.chunker import add_chunk_headers, extract_title, split_text
 from app.services.embedding import embed_texts
 from app.services.parser import parse_file
 
@@ -49,6 +49,11 @@ async def upload_document(
         pieces = split_text(text, chunk_size, chunk_overlap)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    # 给每个 chunk 加上【文档标题】再去做 embedding 和入库：
+    # 同一制度有多个分公司/版本、正文只差数字时，标题是区分版本的关键信号
+    title = extract_title(text, file.filename or "")
+    pieces = add_chunk_headers(pieces, title)
 
     try:
         vectors = embed_texts(pieces)

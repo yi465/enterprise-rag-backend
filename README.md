@@ -203,7 +203,19 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 | Bad Case | 35 条：hit 未命中 8 + 命中但关键词失败 27（其中 28 条回答是“无法回答”） |
 | 平均延迟 | 1273.4 ms |
 
-**Bad Case 分析**：50 个版本的制度正文几乎一样、只有数字不同，向量检索很难区分具体分公司；检索常召回“别的分公司版本”，模型看到多个冲突数字后要么按错版本作答、要么直接说资料不足。下一步方向：把实体/标题写进每个 chunk、按实体做 metadata 过滤、混合检索/Rerank、调阈值。
+**Bad Case 分析**：50 个版本的制度正文几乎一样、只有数字不同，向量检索很难区分具体分公司；检索常召回“别的分公司版本”，模型看到多个冲突数字后要么按错版本作答、要么直接说资料不足。
+
+**已做的修复 + 重评（2026-12-26，报告 `eval/report_medium_v2_fixed.json`）**：在入库时给每个 chunk 前加【文档标题】（`chunker.extract_title / add_chunk_headers`，再算 embedding 与存储），让不同分公司版本在向量和上下文里可区分；重传 300 份后同一套 300 题重评：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| 检索命中率 | 96.9%（252/260） | **99.6%**（259/260） |
+| 关键词命中率 | 89.2%（232/260） | **97.7%**（254/260） |
+| Bad Case | 35 | **6** |
+| 拒答率 | 100%（40/40） | 100%（40/40） |
+| 平均延迟 | 1273.4 ms | 1268.6 ms |
+
+剩余 6 条 Bad Case：1 条检索未命中、5 条命中但关键词失败（多为同实体多制度/多版本混入 Top5，模型看到冲突数字而拒答）；测试更新为 25 条通过（新增标题提取/注入单测）。
 
 **压测基线**（`scripts/load_test.py`，未加缓存/限流，报告 `eval/load_baseline_*.json`）：
 
@@ -217,10 +229,10 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 23 passed
+docker compose exec api pytest -q    # 预期 25 passed
 ```
 
-- `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）
+- `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）、标题提取与 chunk 标题注入
 - `tests/test_rag.py`：mock 掉 embedding / 检索 / 大模型，测拒答、引用、降级
 - `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、LangChain engine 路由、非法 engine 422、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
 - `tests/test_langchain_rag.py`：LangChain 链的拒答 / 正常回答（假模型）/ 模型失败降级
@@ -239,7 +251,7 @@ docker compose exec api pytest -q    # 预期 23 passed
 
 ## 局限与可改进
 
-- 中规模 300 文档 / 300 题实测：hit 96.9%、keyword 89.2%、拒答 100%，35 条 Bad Case 主要来自“50 个分公司版本只差数字、检索命中错版本 / 模型看到冲突数字后拒答”；下一步做 chunk 带标题/实体、metadata 过滤、混合检索/Rerank；
+- 中规模 300 文档 / 300 题：chunk 注入标题后 hit 99.6%、keyword 97.7%、拒答 100%、Bad Case 6（1 条检索未命中 + 5 条命中但关键词失败，多为同实体多制度/多版本混入 Top5 冲突）；下一步可做 metadata 过滤、混合检索/Rerank；
 - 阈值 0.35 偏松（拒答题仍会召回片段，靠 Prompt 兜住）；未做 Rerank / 混合检索；
 - 未做缓存/限流/队列（压测基线：`/retrieve` P95 746ms、QPS 35.9；`/qa/ask` P95 3099ms；本地 CPU/DB 未打满，瓶颈在上游 API）；高并发优化（Redis 缓存、429 限流、异步/并发控制）是下一步；
 - 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；单进程同步调用；
