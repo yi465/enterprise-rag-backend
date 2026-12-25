@@ -14,3 +14,7 @@ __pycache__/
 eval/docs_synth/
 eval/out_*.json
 eval/load_report_*.json
+
+# 合成的中/大规模数据（可由 scripts 重新生成）
+eval/docs_*/
+eval/qa_dataset_*.jsonl

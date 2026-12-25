@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 from app.db import SessionLocal
+from app.services.langchain_agent import answer_question_agent
+from app.services.langchain_rag import answer_question_langchain
 from app.services.rag import answer_question
 
 BASE = Path(__file__).resolve().parent.parent
@@ -22,13 +24,19 @@ def main():
     parser.add_argument("--tag", default="v1", help="报告文件名后缀，例如 v1 / v2")
     parser.add_argument("--prompt-version", default=None, help="v1 或 v2；不传则用 .env 的 PROMPT_VERSION")
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--dataset", default=str(DATASET), help="评测集 jsonl，默认 eval/qa_dataset.jsonl")
+    parser.add_argument("--engine", default="native", choices=["native", "langchain", "agent"])
+    parser.add_argument("--limit", type=int, default=0, help="只跑前 N 条（冒烟用）")
     args = parser.parse_args()
 
+    dataset_path = Path(args.dataset)
     rows = [
         json.loads(line)
-        for line in DATASET.read_text(encoding="utf-8").splitlines()
+        for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    if args.limit:
+        rows = rows[: args.limit]
 
     db = SessionLocal()
     hit = kw_hit = answerable = unanswerable = refused = 0
@@ -40,12 +48,19 @@ def main():
         for row in rows:
             t0 = time.perf_counter()
             try:
-                res = answer_question(
-                    db,
-                    row["question"],
-                    top_k=args.top_k,
-                    prompt_version=args.prompt_version,
-                )
+                if args.engine == "langchain":
+                    res = answer_question_langchain(
+                        db, row["question"], top_k=args.top_k, prompt_version=args.prompt_version
+                    )
+                elif args.engine == "agent":
+                    res = answer_question_agent(db, row["question"], top_k=args.top_k)
+                else:
+                    res = answer_question(
+                        db,
+                        row["question"],
+                        top_k=args.top_k,
+                        prompt_version=args.prompt_version,
+                    )
             except Exception as e:  # 单条出错不影响整份评测
                 res = {
                     "answer": "",
@@ -96,6 +111,8 @@ def main():
 
         report = {
             "tag": args.tag,
+            "engine": args.engine,
+            "dataset": str(dataset_path),
             "prompt_version": args.prompt_version or "default",
             "n": len(rows),
             "answerable": answerable,
