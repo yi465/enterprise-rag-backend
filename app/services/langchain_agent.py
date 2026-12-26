@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.embedding import embed_query
+from app.services.entity import extract_entity
 from app.services.timing import measure
 from app.services.vector_store import search_chunks
 
@@ -59,7 +60,12 @@ def _make_search_tool(db: Session, default_top_k: int, min_score: float, state: 
             k = default_top_k
 
         # 2) 真正干活的还是你自己项目里的检索：问题 → 向量 → pgvector TopK
-        hits = search_chunks(db, embed_query(q), k, min_score)
+        #    模型改写后的 query 若含“在 XX 分公司/中心”，同样按实体过滤
+        entity = extract_entity(q)
+        if entity:
+            hits = search_chunks(db, embed_query(q), k, min_score, entity=entity)
+        else:
+            hits = search_chunks(db, embed_query(q), k, min_score)
         if not hits:
             return "未检索到相关资料。"
 

@@ -27,6 +27,18 @@ async def lifespan(app: FastAPI):
     with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
+    # 幂等建索引：HNSW（向量检索加速）+ documents.sha256 唯一索引（并发去重兜底）。
+    # 多个 worker 同时启动可能竞争，失败就让另一个 worker 建（正常启动顺序下会成功）。
+    for stmt in (
+        "CREATE INDEX IF NOT EXISTS ix_chunks_embedding_hnsw "
+        "ON chunks USING hnsw (embedding vector_cosine_ops)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_sha256 ON documents (sha256)",
+    ):
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(stmt))
+        except Exception:
+            pass
     yield
 
 

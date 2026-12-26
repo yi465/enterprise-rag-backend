@@ -18,7 +18,9 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 7. **工程化**：Docker Compose 一键启动（api / postgres / redis）；pytest 单测与接口测试（mock 掉模型调用）；本 README。
 8. **可观测性**：每个响应带 `X-Request-ID`、`Server-Timing: embed;dur=…, search;dur=…, llm;dur=…`，并输出 JSON 日志（含 total_ms 与各阶段毫秒）；uvicorn 默认 2 个 worker；每个 worker 的 DB 连接池 `pool_size=5/max_overflow=10`、上游信号量 embedding 16 / LLM 8；上传接口改为同步路由（线程池执行，避免同步 embedding 阻塞事件循环）。
 
-> 说明：原计划里的 LangChain 问答链、Tool Calling Agent、Redis 缓存与限流均已实现；异步客户端/并发控制/队列属于下一步。
+9. **流式与实体过滤**：`POST /api/v1/qa/ask/stream` SSE 流式返回（native 引擎，逐 token + 最后 done 带 citations）；问题里带“在 XX 分公司/中心”时检索自动按实体过滤（解决 50 个分公司版本的数字冲突）。
+
+> 说明：原计划里的 LangChain 问答链、Tool Calling Agent、Redis 缓存与限流、可观测/并发、异步客户端、实体过滤、HNSW、唯一约束、SSE 均已实现；队列/CI/Rerank 等属于可选加餐。
 
 ## 架构
 
@@ -64,7 +66,9 @@ enterprise-rag-backend/
 │       ├── langchain_rag.py    # LangChain LCEL 版问答链（engine=langchain）
 │       ├── langchain_agent.py  # LangChain Tool Calling Agent（engine=agent，最多 3 步）
 │       ├── timing.py           # 请求阶段耗时（embed/search/llm）收集
+│       ├── entity.py           # 从问题抽取“在 XX 分公司/中心”实体（检索过滤）
 ├── scripts/eval.py             # 离线评测
+├── scripts/explain_hnsw.py     # EXPLAIN ANALYZE 对比 HNSW 索引（--disable-seqscan）
 ├── scripts/langchain_demo.py   # LangChain 最小示例（逐行注释）
 ├── scripts/load_test.py        # 轻量压测（asyncio + httpx）
 ├── scripts/gen_synthetic_docs.py / gen_eval_ext.py / synth_spec.py  # 合成文档/评测生成（300 文档/300 题）
@@ -275,10 +279,33 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 **结论（如实）**：20→50 并发 QPS 基本持平（30→33），因为信号量 16×2=32 个并发 × embedding 约 1s ≈ 32 QPS，**撞的是我们自己设的保护上限**；把信号量抬到 32×2 也只到 35 QPS 且出现 1 个客户端 ReadError —— 说明**冷路径真正瓶颈在百炼 embedding 的延迟/配额（约 30~35 QPS 上限）**，不是事件循环/线程池；异步化让代码具备更高并发结构，但上游不扩容/不换配额就不会凭空翻倍。今天 embedding 单次耗时在 0.26~1.07s 间波动（比之前的无缓存基线慢），所以两轮数字只能看趋势、不能严格对比；信号量 16 仍保留为默认保护；
 - **要再提速的方向**：缓存（热点）、更高质量/更高配额的 embedding、批量 embedding、限流/排队、多实例与负载均衡；这一步先把结构和观测做对。
 
+### 实体过滤重评（第 3 步，2026-12-26）
+
+问题：剩余 6 条 Bad Case 全是“问题里明确提到某个分公司（福州/香港/杭州），但 Top5 混入了其他分公司的同名制度”，模型看到冲突数字就拒答或答错。
+
+做法：`app/services/entity.py` 用正则抽取“在 XX 分公司/研发中心/交付中心/销售中心/运营中心/服务中心”；`search_chunks(..., entity=...)` 在有实体时追加 `content LIKE '【实体%'` 过滤（chunk 入库时带标题前缀）；native / LangChain / Agent / `/retrieve` / `/qa/ask/stream` 都接上；没有实体的问题不过滤，不影响原 6 份文档。
+
+重评（`eval/report_medium_v2_entity.json`，native + v2，300 题）：
+
+| 版本 | hit_rate | keyword_hit_rate | refusal_rate | Bad Case |
+|---|---|---|---|---|
+| 基线 | 96.9% | 89.2% | 100% | 35 |
+| + chunk 标题注入 | 99.6% | 97.7% | 100% | 6 |
+| + 实体过滤 | **99.6%** | **99.6%** | 100% | **1** |
+
+剩余 1 条 `mu238`（杭州：转正申请提前几天 + 二线城市住宿标准，两个事实分属 `onboarding_guide_11.md` 与 `travel_policy_11.md`）：Top5 没覆盖到 `onboarding_guide_11.md`；后续可用实体过滤时加大 top_k（entity_top_k）或混合检索继续治。平均延迟 1706.6ms（受上游波动影响大，不单归因于实体过滤）。
+
+### 索引、并发去重与 SSE（第 4 步，2026-12-26）
+
+- **HNSW**：启动时 `CREATE INDEX IF NOT EXISTS ix_chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops)`；`scripts/explain_hnsw.py` 实测（900 chunks）：建索引前 **Seq Scan 23.665ms** → 建索引后 **Index Scan using ix_chunks_embedding_hnsw 2.139ms**（`enable_seqscan=off` 时 1.388ms）；数据量越大收益越明显；
+- **上传去重唯一约束**：`CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_sha256 ON documents (sha256)`；并发上传同一文件时，`flush/commit` 触发的 IntegrityError 会回滚并返回先入库的那份文档；实测 2 轮并发上传均 **200 + 同一个 id**，docs/chunks 恢复 300/900；
+- **SSE 流式**：`POST /api/v1/qa/ask/stream`（native 引擎）：`event: token` 逐段输出、`event: done` 带 answer/citations/cached、异常 `event: error` 降级；真实调用返回 **52 个 token 事件**，第二次命中缓存 0.009s（2 个事件）；流式响应头发出后失败无法改状态码，只能发 error 事件；
+- 测试更新为 **39 passed**（新增实体抽取/过滤 2 条、SSE 1 条）。
+
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 36 passed
+docker compose exec api pytest -q    # 预期 39 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）、标题提取与 chunk 标题注入
@@ -289,6 +316,8 @@ docker compose exec api pytest -q    # 预期 36 passed
 - `tests/test_cache_and_rate_limit.py`：缓存 key、`/retrieve` 缓存命中、`X-No-Cache` 绕过、degraded 不缓存、429 限流、Redis 熔断（都用假 Redis，不依赖真实 Redis）
 - `tests/test_observability.py`：X-Request-ID、阶段耗时收集、`/retrieve` 返回 `Server-Timing`
 - `tests/test_async_rag.py`：异步问答链路（假 embedding/假模型）拒答与正常回答
+- `tests/test_entity.py`：实体抽取（分公司/中心）与问答传实体过滤
+- `tests/test_stream.py`：SSE 流式问答（假流式模型）
 
 ## 主要设计取舍
 
@@ -304,11 +333,12 @@ docker compose exec api pytest -q    # 预期 36 passed
 
 ## 局限与可改进
 
-- 中规模 300 文档 / 300 题：chunk 注入标题后 hit 99.6%、keyword 97.7%、拒答 100%、Bad Case 6（1 条检索未命中 + 5 条命中但关键词失败，多为同实体多制度/多版本混入 Top5 冲突）；下一步可做 metadata 过滤、混合检索/Rerank；
+- 中规模 300 文档 / 300 题：chunk 注入标题后 hit 99.6%、keyword 97.7%、Bad Case 6；加实体过滤后 hit 99.6%、keyword 99.6%、Bad Case 1（剩 1 条多跳 Top5 未覆盖第二份文档）；未做混合检索/Rerank，可继续优化；
 - 阈值 0.35 偏松（拒答题仍会召回片段，靠 Prompt 兜住）；未做 Rerank / 混合检索；
-- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；已做阶段耗时（Server-Timing + JSON 日志）、2 worker、DB 连接池、上游信号量、上传线程池修复、AsyncOpenAI 异步 embedding/LLM（async 路由）、`X-No-Cache` 冷路径压测；**未做** LangChain/Agent 的异步链（仍线程池包装）、metadata 过滤/混合检索、HNSW、SSE、上传去重唯一约束（下一步）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；
+- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；已做阶段耗时（Server-Timing + JSON 日志）、2 worker、DB 连接池、上游信号量、上传线程池修复、AsyncOpenAI 异步 embedding/LLM（async 路由）、`X-No-Cache` 冷路径压测、实体过滤、HNSW 索引、sha256 唯一约束、SSE 流式；**未做** LangChain/Agent 的异步链（仍线程池包装）、混合检索/Rerank、队列/CI（可选）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；SSE 只支持 native 引擎、流式开始后失败只能发 error 事件不能改状态码；
 - 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；单进程同步调用；
 - Agent 目前是单工具（`search_docs`）、无多轮会话状态、无 LangGraph 持久化，仅用于单问；实测一个问题可能触发 1~2 次工具调用（citations 变多、token 更贵）；
 - 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；
 - 900 chunks 仍是顺序扫描；更大数据量可加 HNSW / IVFFlat；
 - `/qa/ask` 随机问题缓存命中很低（4.5%）：缓存只对重复/热点问题有效，不重复的问题仍要走 embedding + LLM；
+- 修改检索逻辑/模型/Prompt 时不会自动失效旧缓存（key 只带文档版本号），部署时需手动 bump 文档版本或清缓存；

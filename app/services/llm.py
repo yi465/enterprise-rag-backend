@@ -74,6 +74,25 @@ def chat(messages: list[dict], max_retries: int = 2) -> str | None:
     return None
 
 
+async def astream_chat(messages: list[dict]):
+    """流式版：逐段 yield 文本增量（SSE 用）；异常交给上层处理/降级。"""
+    client, sem = _get_async_state()
+    async with sem:
+        stream = await client.chat.completions.create(
+            model=settings.deepseek_model,
+            messages=messages,
+            temperature=0.2,
+            max_tokens=1024,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta
+
+
 async def achat(messages: list[dict], max_retries: int = 2) -> str | None:
     """异步版：成功返回文本；超时/网络/接口错误重试后仍失败，返回 None。"""
     try:

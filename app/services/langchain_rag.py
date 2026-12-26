@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.embedding import embed_query
+from app.services.entity import extract_entity
 from app.services.rag import SYSTEM_PROMPTS, _to_citations
 from app.services.timing import measure
 from app.services.vector_store import search_chunks
@@ -62,8 +63,12 @@ def answer_question_langchain(
     min_score = settings.min_score if min_score is None else min_score
     version = prompt_version or settings.prompt_version
 
-    # 1) 检索：复用项目原有的 embedding + pgvector 检索
-    hits = search_chunks(db, embed_query(question), top_k, min_score)
+    # 1) 检索：复用项目原有的 embedding + pgvector 检索（有实体名时做实体过滤）
+    entity = extract_entity(question)
+    if entity:
+        hits = search_chunks(db, embed_query(question), top_k, min_score, entity=entity)
+    else:
+        hits = search_chunks(db, embed_query(question), top_k, min_score)
     citations = _to_citations(hits)
 
     # 2) 没命中 → 直接拒答，不调模型

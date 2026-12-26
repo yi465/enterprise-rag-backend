@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.services.embedding import embed_query, embed_query_async
+from app.services.entity import extract_entity
 from app.services.llm import achat, chat
 from app.services.vector_store import search_chunks
 
@@ -68,7 +69,11 @@ def answer_question(
     version = prompt_version or settings.prompt_version
 
     qvec = embed_query(question)
-    hits = search_chunks(db, qvec, top_k, min_score)
+    entity = extract_entity(question)
+    if entity:
+        hits = search_chunks(db, qvec, top_k, min_score, entity=entity)
+    else:
+        hits = search_chunks(db, qvec, top_k, min_score)
     citations = _to_citations(hits)
 
     if not hits:
@@ -109,7 +114,11 @@ async def answer_question_async(
     version = prompt_version or settings.prompt_version
 
     qvec = await embed_query_async(question)
-    hits = await run_in_threadpool(search_chunks, db, qvec, top_k, min_score)
+    entity = extract_entity(question)
+    if entity:
+        hits = await run_in_threadpool(search_chunks, db, qvec, top_k, min_score, None, entity)
+    else:
+        hits = await run_in_threadpool(search_chunks, db, qvec, top_k, min_score)
     citations = _to_citations(hits)
 
     if not hits:

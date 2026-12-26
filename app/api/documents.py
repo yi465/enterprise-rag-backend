@@ -3,6 +3,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -76,17 +77,26 @@ def upload_document(
         chunk_count=len(pieces),
     )
     db.add(doc)
-    db.flush()
-    db.add_all(
-        Chunk(
-            document_id=doc.id,
-            chunk_index=i,
-            content=content,
-            embedding=vector,
+    try:
+        # 注意：并发上传时唯一约束可能在 flush（而不是 commit）时就触发，所以两步都包进 try
+        db.flush()
+        db.add_all(
+            Chunk(
+                document_id=doc.id,
+                chunk_index=i,
+                content=content,
+                embedding=vector,
+            )
+            for i, (content, vector) in enumerate(zip(pieces, vectors))
         )
-        for i, (content, vector) in enumerate(zip(pieces, vectors))
-    )
-    db.commit()
+        db.commit()
+    except IntegrityError:
+        # 并发上传同一文件时，唯一索引兜底：回滚并返回先入库的那份文档
+        db.rollback()
+        existing = db.execute(select(Document).where(Document.sha256 == digest)).scalars().first()
+        if existing is not None:
+            return existing
+        raise HTTPException(status_code=500, detail="文档保存冲突，请重试")
     db.refresh(doc)
     # 文档库变了 → 版本号 +1，让检索/问答的旧缓存失效
     bump_docs_version()

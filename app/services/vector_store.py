@@ -12,6 +12,7 @@ def search_chunks(
     top_k: int = 5,
     min_score: float = 0.35,
     document_ids: list[str] | None = None,
+    entity: str | None = None,
 ) -> list[dict]:
     with measure("search_ms"):
         dist = Chunk.embedding.cosine_distance(qvec)  # 余弦距离，越小越像
@@ -23,6 +24,9 @@ def search_chunks(
         )
         if document_ids:
             stmt = stmt.where(Chunk.document_id.in_(document_ids))
+        if entity:
+            # chunk 内容入库时已加【文档标题】前缀（标题以实体名开头），这里按实体过滤
+            stmt = stmt.where(Chunk.content.like(f"【{entity}%"))
 
         rows = db.execute(stmt).all()
         results: list[dict] = []
