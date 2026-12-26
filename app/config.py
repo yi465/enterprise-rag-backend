@@ -31,7 +31,15 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 20
     agent_min_score: float = 0.45
     cache_ttl_seconds: int = 300
+    cache_enabled: bool = True
     prompt_version: str = "v2"
+
+    # 限流（固定窗口，按 API Key + 接口分别计数；admin key 默认不限制）
+    rate_limit_enabled: bool = True
+    rate_limit_window_seconds: int = 60
+    rate_limit_retrieve_per_minute: int = 300
+    rate_limit_qa_per_minute: int = 60
+    rate_limit_admin_exempt: bool = True
 
 
 settings = Settings()

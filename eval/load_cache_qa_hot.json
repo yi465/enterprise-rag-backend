@@ -1,0 +1,18 @@
+{
+  "endpoint": "/api/v1/qa/ask",
+  "users": 3,
+  "duration_s": 30.0,
+  "requests": 3138,
+  "qps": 104.52,
+  "ok_codes": {
+    "200": 3138
+  },
+  "errors": {},
+  "cached_hits": 3130,
+  "uncached": 8,
+  "cache_hit_rate": 0.997,
+  "p50_ms": 20.0,
+  "p95_ms": 33.4,
+  "p99_ms": 52.8,
+  "avg_ms": 25.0
+}

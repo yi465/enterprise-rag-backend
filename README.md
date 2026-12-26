@@ -4,7 +4,7 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 
 一个**个人项目**：用 Python/FastAPI 做的企业文档问答服务 —— 上传 PDF/Word/Markdown → 切块 → 向量化存入 pgvector → 提问时检索相关片段 → 让 DeepSeek 只根据这些片段回答并给出引用。
 
-- 技术栈：Python 3.12 · FastAPI · SQLAlchemy 2 · PostgreSQL + pgvector · OpenAI SDK（DeepSeek 对话 + 阿里云百炼 Embedding）· LangChain（可选问答链）· Docker Compose · pytest
+- 技术栈：Python 3.12 · FastAPI · SQLAlchemy 2 · PostgreSQL + pgvector · Redis（缓存/限流）· OpenAI SDK（DeepSeek 对话 + 阿里云百炼 Embedding）· LangChain（可选问答链）· Docker Compose · pytest
 - 目标岗位：AI 应用后端 / Python 后端实习生
 
 ## 功能
@@ -14,9 +14,10 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 3. **超时重试与降级**：模型调用超时 20 秒、失败重试 2 次（0.5s / 1s 退避）；仍失败则返回检索到的资料并标记 `degraded: true`，不让接口报错崩掉。API Key 只保存在服务端 `.env`，不提交 git、不下发前端。
 4. **评测**：自建 6 份企业制度文档 + 20 条问答对（18 可答 + 2 拒答），脚本自动统计检索命中率 / 关键词命中率 / 拒答率 / 延迟 / Bad Case，并对 Prompt v1 / v2 做对比；并扩到 300 份合成文档 / 300 条评测做中规模评测与压测基线。
 5. **接口鉴权（简单版）**：除 `/healthz` 外，接口需要请求头 `X-API-Key`。普通 key 可上传/查询/检索/问答；管理员 key 才能删除文档——缺少或错误的 key 返回 **401**，普通 key 删除返回 **403**。演示用 key 写在 `.env` 的 `API_KEY` / `ADMIN_API_KEY`，生产要换成随机强 key。
-6. **工程化**：Docker Compose 一键启动；pytest 单测与接口测试（mock 掉模型调用）；本 README。
+6. **缓存与限流**：Redis 缓存 `/retrieve`、`/qa/ask` 的结果（key 含问题、参数、engine、Prompt 版本和**文档版本号**；TTL 300s；上传/删除文档会让版本号 +1，旧缓存自动失效；`degraded` 降级回答不缓存）；按 API Key + 接口做固定窗口限流（普通 key：`/retrieve` 300 次/分、`/qa/ask` 60 次/分；管理员 key 默认豁免），超限返回 **429 + Retry-After**；Redis 不可用时 5 秒熔断 + 自动放行，不影响接口返回。
+7. **工程化**：Docker Compose 一键启动（api / postgres / redis）；pytest 单测与接口测试（mock 掉模型调用）；本 README。
 
-> 说明：原计划的“轻量 Agent（低置信度改写 Query）”和“Redis 缓存”属于可选加餐，当前版本未做，故文档/代码中不包含它们。
+> 说明：原计划里的 LangChain 问答链、Tool Calling Agent、Redis 缓存与限流均已实现；异步客户端/并发控制/队列属于下一步。
 
 ## 架构
 
@@ -148,6 +149,10 @@ curl.exe -X DELETE "http://localhost:8000/api/v1/documents/<id>" -H "X-API-Key: 
 
 `reason` 取值：`ok` / `no_hit`（检索为空，拒答）/ `llm_unavailable`（模型失败，降级返回片段）。
 
+**缓存与限流（2026-12-26 新增）**：
+- `/retrieve`、`/qa/ask` 响应多一个 `"cached": true/false`；缓存 TTL 300s；上传/删除文档后旧缓存自动失效；degraded 回答不缓存；Redis 故障时 5 秒熔断 + 自动绕过；
+- 限流固定窗口 60s：普通 key `/retrieve` 300 次/分、`/qa/ask` 60 次/分；管理员 key 默认豁免；超限 **429**，带 `Retry-After` 和 `X-RateLimit-Limit / Remaining / Reset`（正常响应也带这三个头）。
+
 ## 评测
 
 **数据**：`eval/docs/` 6 份自编企业制度文档（差旅报销、请假、信息安全、IT 支持、员工手册、入职指南）；`eval/qa_dataset.jsonl` 20 条（18 条可答，2 条文档里没有的必须拒答）。每条可答题带 `expected_doc`（答案应出自哪篇文档）和 `required_keywords`（答案里必须出现的关键词）。
@@ -226,10 +231,30 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 
 压测时容器资源：api CPU ≤15%、内存约 166MB；postgres CPU 峰值约 25%、内存约 68MB。**本地 CPU/DB 远未打满，延迟主要来自外部 embedding / DeepSeek 调用** → 高并发优化优先做查询缓存、限流 429、并发控制，而不是先加机器。
 
+### Redis 缓存与限流实测（2026-12-26）
+
+**实测结果**（报告 `eval/load_cache_*.json`、`eval/load_rate_limit.json`；热点问句集 `eval/load_queries_hot.jsonl` = 20 个高频问题占 60% 权重）：
+
+| 场景 | 请求/时长 | QPS | P50 | P95 | P99 | 缓存命中率 | 说明 |
+|---|---|---|---|---|---|---|---|
+| `/retrieve` 无缓存基线（20 用户 60s） | 2168 / 60.4s | 35.9 | 474.5ms | 746.1ms | 985.6ms | — | 普通 key |
+| `/retrieve` 有缓存（20 用户 60s，同 300 题） | **6973** / 60.1s | **116.1** | 117.6ms | **364.1ms** | 507.0ms | **95.5%** | admin key 免限流便于对比 |
+| `/qa/ask` 无缓存基线（3 用户 30s，随机题） | 40 / 32.5s | 1.23 | 2012ms | 3099ms | 5172ms | — | 普通 key |
+| `/qa/ask` 有缓存（3 用户 30s，随机 300 题） | 66 / 31.0s | 2.13 | 1204ms | 1895ms | 2428ms | **4.5%** | 命中低，提升主要来自上游波动，不能全算缓存功劳 |
+| `/qa/ask` 有缓存（3 用户 30s，热点重复问 60%） | **3138** / 30.0s | **104.5** | 20.0ms | **33.4ms** | 52.8ms | **99.7%** | 缓存只对重复/热点问题有效 |
+
+**限流验证**（普通 key、20 用户 20s、`/retrieve`）：2400 请求里 **300 次 200 + 2100 次 429**（300 次/分卡住）；429 实测响应头：`Retry-After: 26`、`X-RateLimit-Limit: 300`、`X-RateLimit-Remaining: 0`。
+
+**自查记录**：
+- 单元测试 **30 passed**（新增缓存 key/命中、degraded 不缓存、限流 429、Redis 熔断 5 条）；
+- 实测缓存：`/retrieve` 0.93s→0.015s、`/qa/ask` 1.12s→0.014s；TTL 实测 271s；上传/删除临时文档后同一问题缓存 `cached` 由 true→false→true→false（版本号 2），文档/分块数恢复 300/900；
+- 故障演练：停掉 Redis 时 `/retrieve` 仍返回 200（熔断+放行），首次 Redis 故障请求从 **14.5s 降到 4.2s**（原因是 Docker 内 DNS 解析失败每次约 3.3s，一次请求曾有 4 次 Redis 调用；加 5 秒熔断后只付一次）；Redis 无持久化卷，重启后缓存清零（可接受，缓存只是加速层）；
+- 限流用固定窗口（窗口边界可能有 2 倍瞬时突发），生产可换滑动窗口/令牌桶；管理员 key 豁免只是为了内部压测，不代表安全策略完整。
+
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 25 passed
+docker compose exec api pytest -q    # 预期 30 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）、标题提取与 chunk 标题注入
@@ -237,6 +262,7 @@ docker compose exec api pytest -q    # 预期 25 passed
 - `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、LangChain engine 路由、非法 engine 422、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
 - `tests/test_langchain_rag.py`：LangChain 链的拒答 / 正常回答（假模型）/ 模型失败降级
 - `tests/test_langchain_agent.py`：Agent 调工具后回答 / 不调工具拒答 / 超步数降级 / 模型失败降级（假模型）
+- `tests/test_cache_and_rate_limit.py`：缓存 key、`/retrieve` 缓存命中、degraded 不缓存、429 限流、Redis 熔断（都用假 Redis，不依赖真实 Redis）
 
 ## 主要设计取舍
 
@@ -245,6 +271,7 @@ docker compose exec api pytest -q    # 预期 25 passed
 - **检索**：余弦距离 `<=>` 排序，`score = 1 - 距离`，先取 TopK 再按阈值过滤；
 - **引用**：把检索片段编号拼进 Prompt，要求 `[n]` 引用，返回的 `citations` 与编号顺序一一对应；
 - **降级**：模型超时/失败不抛 500，返回检索片段 + `degraded: true`；无命中直接拒答不调模型（省 token、避免幻觉）；
+- **缓存与限流**：缓存 key 带文档版本号（上传/删除自动失效）、TTL 300s、只缓存非 degraded 结果；Redis 挂着时 5 秒熔断 + fail-open 不拖垮接口；限流 Redis 固定窗口按 API Key+接口计数，超限 429 + Retry-After；
 - **Key 安全**：`.env` + `.gitignore`；`/healthz`、文档管理、评测都在服务端；前端只拿到答案和引用；
 - **幂等与鉴权**：上传前用文件 SHA-256 查重，同内容再传直接返回已有文档；接口用 `X-API-Key` 区分普通/管理员权限（401 未认证 vs 403 无权限）；
 - **三引擎**：主链路仍用原生 SDK（透明、可控）；另加 LangChain LCEL 版（`engine=langchain`）与 LangChain Tool Calling Agent 版（`engine=agent`）用于对比和学习，检索都复用自研 `search_chunks`，没有迁移到 LangChain 的 PGVector collection；Agent 最多 3 步（`MAX_STEPS=3`），模型没调工具就按拒答处理，超步数降级。
@@ -253,8 +280,9 @@ docker compose exec api pytest -q    # 预期 25 passed
 
 - 中规模 300 文档 / 300 题：chunk 注入标题后 hit 99.6%、keyword 97.7%、拒答 100%、Bad Case 6（1 条检索未命中 + 5 条命中但关键词失败，多为同实体多制度/多版本混入 Top5 冲突）；下一步可做 metadata 过滤、混合检索/Rerank；
 - 阈值 0.35 偏松（拒答题仍会召回片段，靠 Prompt 兜住）；未做 Rerank / 混合检索；
-- 未做缓存/限流/队列（压测基线：`/retrieve` P95 746ms、QPS 35.9；`/qa/ask` P95 3099ms；本地 CPU/DB 未打满，瓶颈在上游 API）；高并发优化（Redis 缓存、429 限流、异步/并发控制）是下一步；
+- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；未做异步客户端/并发控制/队列/多 worker/连接池（下一步）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；
 - 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；单进程同步调用；
 - Agent 目前是单工具（`search_docs`）、无多轮会话状态、无 LangGraph 持久化，仅用于单问；实测一个问题可能触发 1~2 次工具调用（citations 变多、token 更贵）；
 - 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；
-- 900 chunks 仍是顺序扫描；更大数据量可加 HNSW / IVFFlat。
+- 900 chunks 仍是顺序扫描；更大数据量可加 HNSW / IVFFlat；
+- `/qa/ask` 随机问题缓存命中很低（4.5%）：缓存只对重复/热点问题有效，不重复的问题仍要走 embedding + LLM。

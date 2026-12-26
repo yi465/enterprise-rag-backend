@@ -58,6 +58,16 @@ async def worker(name: int, client: httpx.AsyncClient, url: str, headers: dict,
             stats["codes"][str(r.status_code)] = stats["codes"].get(str(r.status_code), 0) + 1
             if r.status_code >= 500:
                 stats["errors"]["5xx"] = stats["errors"].get("5xx", 0) + 1
+            if r.status_code == 200:
+                # 缓存命中统计：接口返回体里有 "cached": true/false
+                try:
+                    payload = r.json()
+                    if isinstance(payload, dict) and payload.get("cached") is True:
+                        stats["cached_hits"] += 1
+                    else:
+                        stats["uncached"] += 1
+                except Exception:
+                    pass
         except Exception as e:  # 超时/连接错误
             stats["errors"][type(e).__name__] = stats["errors"].get(type(e).__name__, 0) + 1
         await asyncio.sleep(0)  # 让出事件循环
@@ -79,7 +89,7 @@ async def main() -> None:
     queries = load_queries(args.queries)
     weights = [float(q.get("weight", 1)) for q in queries]
     headers = {"X-API-Key": args.api_key}
-    stats = {"latencies": [], "codes": {}, "errors": {}}
+    stats = {"latencies": [], "codes": {}, "errors": {}, "cached_hits": 0, "uncached": 0}
 
     limits = httpx.Limits(max_connections=args.users + 5, max_keepalive_connections=args.users + 5)
     start = time.perf_counter()
@@ -105,6 +115,11 @@ async def main() -> None:
         "qps": round(total / elapsed, 2) if elapsed else 0,
         "ok_codes": stats["codes"],
         "errors": stats["errors"],
+        "cached_hits": stats["cached_hits"],
+        "uncached": stats["uncached"],
+        "cache_hit_rate": round(
+            stats["cached_hits"] / (stats["cached_hits"] + stats["uncached"]), 3
+        ) if (stats["cached_hits"] + stats["uncached"]) else 0,
         "p50_ms": round(percentile(lat, 50), 1),
         "p95_ms": round(percentile(lat, 95), 1),
         "p99_ms": round(percentile(lat, 99), 1),

@@ -10,6 +10,7 @@ from app.db import get_db
 from app.models import Chunk, Document
 from app.schemas import DocumentOut
 from app.security import require_admin_key, require_api_key
+from app.services.cache import bump_docs_version
 from app.services.chunker import add_chunk_headers, extract_title, split_text
 from app.services.embedding import embed_texts
 from app.services.parser import parse_file
@@ -86,6 +87,8 @@ async def upload_document(
     )
     db.commit()
     db.refresh(doc)
+    # 文档库变了 → 版本号 +1，让检索/问答的旧缓存失效
+    bump_docs_version()
     return doc
 
 
@@ -113,4 +116,6 @@ def delete_document(
         raise HTTPException(status_code=404, detail="文档不存在")
     db.delete(doc)
     db.commit()
+    # 删除文档后同样让旧缓存失效
+    bump_docs_version()
     return {"deleted": document_id}

@@ -1,0 +1,19 @@
+{
+  "endpoint": "/api/v1/retrieve",
+  "users": 20,
+  "duration_s": 20.1,
+  "requests": 2400,
+  "qps": 119.61,
+  "ok_codes": {
+    "200": 300,
+    "429": 2100
+  },
+  "errors": {},
+  "cached_hits": 101,
+  "uncached": 199,
+  "cache_hit_rate": 0.337,
+  "p50_ms": 89.5,
+  "p95_ms": 335.7,
+  "p99_ms": 472.2,
+  "avg_ms": 123.6
+}
