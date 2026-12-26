@@ -1,4 +1,5 @@
 """可观测性测试：请求 ID、阶段耗时收集、/retrieve 返回 Server-Timing。"""
+import asyncio
 import time
 import uuid
 
@@ -36,9 +37,9 @@ def test_retrieve_has_server_timing(monkeypatch):
     monkeypatch.setattr(qa_api, "get_json", lambda key: None)
     monkeypatch.setattr(qa_api, "set_json", lambda key, value: None)
 
-    def fake_embed(q):
+    async def fake_embed(q):
         with timing.measure("embed_ms"):
-            time.sleep(0.01)
+            await asyncio.sleep(0.01)
         return [0.0] * 1024
 
     def fake_search(db, qvec, top_k, min_score):
@@ -46,7 +47,7 @@ def test_retrieve_has_server_timing(monkeypatch):
             time.sleep(0.01)
         return []
 
-    monkeypatch.setattr(qa_api, "embed_query", fake_embed)
+    monkeypatch.setattr(qa_api, "embed_query_async", fake_embed)
     monkeypatch.setattr(qa_api, "search_chunks", fake_search)
 
     r = client.post(

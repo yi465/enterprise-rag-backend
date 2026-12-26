@@ -36,7 +36,7 @@ def test_retrieve_uses_cache(monkeypatch):
     )
     calls = {"embed": 0}
 
-    def fake_embed(q):
+    async def fake_embed(q):
         calls["embed"] += 1
         return [0.0] * 1024
 
@@ -48,7 +48,7 @@ def test_retrieve_uses_cache(monkeypatch):
         "content": "一线城市住宿标准 500 元。",
         "score": 0.88,
     }
-    monkeypatch.setattr(qa_api, "embed_query", fake_embed)
+    monkeypatch.setattr(qa_api, "embed_query_async", fake_embed)
     monkeypatch.setattr(qa_api, "search_chunks", lambda db, qvec, top_k, min_score: [hit])
 
     question = f"缓存测试-{uuid.uuid4().hex}"
@@ -76,7 +76,7 @@ def test_qa_degraded_not_cached(monkeypatch):
     )
     calls = {"n": 0}
 
-    def fake_answer(db, q, top_k=None, min_score=None):
+    async def fake_answer(db, q, top_k=None, min_score=None):
         calls["n"] += 1
         return {
             "answer": "模型服务暂时不可用",
@@ -85,7 +85,7 @@ def test_qa_degraded_not_cached(monkeypatch):
             "reason": "llm_unavailable",
         }
 
-    monkeypatch.setattr(qa_api, "answer_question", fake_answer)
+    monkeypatch.setattr(qa_api, "answer_question_async", fake_answer)
     question = f"降级缓存测试-{uuid.uuid4().hex}"
     for _ in range(2):
         r = client.post("/api/v1/qa/ask", json={"question": question}, headers=USER_HEADERS)
@@ -120,16 +120,15 @@ def test_rate_limit_429(monkeypatch):
     temp_key = f"rate-test-{uuid.uuid4().hex}"
     monkeypatch.setattr(settings, "api_key", temp_key)
     monkeypatch.setattr(settings, "rate_limit_qa_per_minute", 2)
-    monkeypatch.setattr(
-        qa_api,
-        "answer_question",
-        lambda db, q, top_k=None, min_score=None: {
+    async def fake_answer(db, q, top_k=None, min_score=None):
+        return {
             "answer": "ok [1]",
             "citations": [],
             "degraded": False,
             "reason": "ok",
-        },
-    )
+        }
+
+    monkeypatch.setattr(qa_api, "answer_question_async", fake_answer)
     headers = {"X-API-Key": temp_key}
     question = f"限流测试-{uuid.uuid4().hex}"
 
@@ -143,6 +142,38 @@ def test_rate_limit_429(monkeypatch):
     assert r1.headers.get("X-RateLimit-Limit") == "2"
     assert r2.headers.get("X-RateLimit-Remaining") == "0"
     assert r3.headers.get("X-RateLimit-Remaining") == "0"
+
+
+def test_retrieve_no_cache_header_skips_cache(monkeypatch):
+    # X-No-Cache: 1 → 不读缓存、不写缓存（用于冷路径压测/调试）
+    monkeypatch.setattr(qa_api, "get_docs_version", lambda: 1)
+    monkeypatch.setattr(qa_api, "get_json", lambda key: {"should_not_be_returned": True})
+    monkeypatch.setattr(qa_api, "set_json", lambda key, value: None)
+
+    async def fake_embed(q):
+        return [0.0] * 1024
+
+    hit = {
+        "chunk_id": 1,
+        "document_id": "doc-1",
+        "filename": "travel_policy.md",
+        "chunk_index": 0,
+        "content": "500 元",
+        "score": 0.9,
+    }
+    monkeypatch.setattr(qa_api, "embed_query_async", fake_embed)
+    monkeypatch.setattr(qa_api, "search_chunks", lambda db, qvec, top_k, min_score: [hit])
+
+    r = client.post(
+        "/api/v1/retrieve",
+        json={"question": f"no-cache-{uuid.uuid4().hex}"},
+        headers={**USER_HEADERS, "X-No-Cache": "1"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["cached"] is False
+    assert body["hits"] == [hit]
+    assert "should_not_be_returned" not in body
 
 
 def test_redis_circuit_breaker(monkeypatch):

@@ -258,12 +258,27 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 - **请求 ID + 阶段耗时**：每个响应带 `X-Request-ID`、`Server-Timing`（embed/search/llm 毫秒），同时打一行 JSON 日志；实测 `/qa/ask`（langchain）`embed=188.7ms / search=49.2ms / llm=1114.5ms`（总 1362ms，**LLM 占 82%**），`/retrieve` `embed=556.7ms / search=53.4ms`；
 - **并发配置**：uvicorn 默认 `--workers 2`（可用 `UVICORN_WORKERS` 覆盖）；每 worker 连接池 `pool_size=5 / max_overflow=10`、信号量 `embedding=16 / llm=8`；上传接口改为同步路由，整段（解析/切块/embedding/DB）在线程池跑，不再阻塞事件循环；
 - **2 worker 缓存压测**（admin key、20 用户 60s、`/retrieve`，`eval/load_cache_retrieve_2w.json`）：6224 请求、QPS 103.5、P95 421.3ms、P99 618.7ms、缓存命中 95.0%；对比单 worker 缓存（6973/QPS 116.1/P95 364.1ms）**热点命中路径没有提升、反而略降约 10%** —— 说明缓存命中路径不是 worker 瓶颈（增加 worker 同时带来连接/调度/观测开销）；worker 与信号量的价值要在缓存未命中、上传、LLM 重活路径上验证；
-- **未做**：async OpenAI / httpx 客户端、冷缓存/高并发 LLM 压测（下一步做）。
+- **未做**：LangChain/Agent 异步链（仍走线程池包装）、冷缓存 LLM 压测；下一步见下。
+
+### 异步客户端与冷路径压测（2026-12-26，第 2 步后半）
+
+- **异步改造**：`embedding.embed_texts_async / embed_query_async` 用 `AsyncOpenAI`，`llm.achat` 用异步调用；`/retrieve`、`/qa/ask`（native 引擎）改为 `async def` 路由；DB 查询与同步缓存调用放 `run_in_threadpool`；LangChain / Agent 引擎仍同步，但用 `run_in_threadpool` 包装，不阻塞事件循环；异步客户端/信号量按事件循环缓存；上传保持同步路由在线程池执行；
+- **冷路径开关**：请求头 `X-No-Cache: 1` 跳过缓存读/写（`scripts/load_test.py --no-cache`），用于压“缓存不命中”的真实路径；
+- **实测**（admin key 免限流、`/retrieve`、`--no-cache`、每次请求都调 embedding）：
+
+| 场景 | 请求/时长 | QPS | P50 | P95 | P99 | 错误 |
+|---|---|---|---|---|---|---|
+| 20 用户 60s（信号量 16/worker×2） | 1848 / 60.9s | 30.3 | 505.3ms | 1017.5ms | 1318.2ms | 0 |
+| 50 用户 30s（信号量 16×2） | 1021 / 31.2s | 32.8 | 1186.6ms | 2110.4ms | 3947.7ms | 0 |
+| 50 用户 30s（临时把信号量调到 32×2） | 1086 / 30.7s | 35.3 | 1049.1ms | 2055.2ms | 3213.6ms | 1 × ReadError |
+
+**结论（如实）**：20→50 并发 QPS 基本持平（30→33），因为信号量 16×2=32 个并发 × embedding 约 1s ≈ 32 QPS，**撞的是我们自己设的保护上限**；把信号量抬到 32×2 也只到 35 QPS 且出现 1 个客户端 ReadError —— 说明**冷路径真正瓶颈在百炼 embedding 的延迟/配额（约 30~35 QPS 上限）**，不是事件循环/线程池；异步化让代码具备更高并发结构，但上游不扩容/不换配额就不会凭空翻倍。今天 embedding 单次耗时在 0.26~1.07s 间波动（比之前的无缓存基线慢），所以两轮数字只能看趋势、不能严格对比；信号量 16 仍保留为默认保护；
+- **要再提速的方向**：缓存（热点）、更高质量/更高配额的 embedding、批量 embedding、限流/排队、多实例与负载均衡；这一步先把结构和观测做对。
 
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 33 passed
+docker compose exec api pytest -q    # 预期 36 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）、标题提取与 chunk 标题注入
@@ -271,8 +286,9 @@ docker compose exec api pytest -q    # 预期 33 passed
 - `tests/test_api.py`：健康检查（免鉴权）、无 key 401、空问题 400、问答接口、LangChain engine 路由、非法 engine 422、上传 → 同文件重复上传去重 → 普通 key 删除 403 → 管理员 key 删除 200（上传用 mock embedding，数据库用真实 pgvector）
 - `tests/test_langchain_rag.py`：LangChain 链的拒答 / 正常回答（假模型）/ 模型失败降级
 - `tests/test_langchain_agent.py`：Agent 调工具后回答 / 不调工具拒答 / 超步数降级 / 模型失败降级（假模型）
-- `tests/test_cache_and_rate_limit.py`：缓存 key、`/retrieve` 缓存命中、degraded 不缓存、429 限流、Redis 熔断（都用假 Redis，不依赖真实 Redis）
+- `tests/test_cache_and_rate_limit.py`：缓存 key、`/retrieve` 缓存命中、`X-No-Cache` 绕过、degraded 不缓存、429 限流、Redis 熔断（都用假 Redis，不依赖真实 Redis）
 - `tests/test_observability.py`：X-Request-ID、阶段耗时收集、`/retrieve` 返回 `Server-Timing`
+- `tests/test_async_rag.py`：异步问答链路（假 embedding/假模型）拒答与正常回答
 
 ## 主要设计取舍
 
@@ -290,7 +306,7 @@ docker compose exec api pytest -q    # 预期 33 passed
 
 - 中规模 300 文档 / 300 题：chunk 注入标题后 hit 99.6%、keyword 97.7%、拒答 100%、Bad Case 6（1 条检索未命中 + 5 条命中但关键词失败，多为同实体多制度/多版本混入 Top5 冲突）；下一步可做 metadata 过滤、混合检索/Rerank；
 - 阈值 0.35 偏松（拒答题仍会召回片段，靠 Prompt 兜住）；未做 Rerank / 混合检索；
-- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；已做阶段耗时（Server-Timing + JSON 日志）、2 worker、DB 连接池、上游信号量、上传线程池修复；**未做** async OpenAI/httpx 客户端与冷缓存高并发基准（下一步）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；
+- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；已做阶段耗时（Server-Timing + JSON 日志）、2 worker、DB 连接池、上游信号量、上传线程池修复、AsyncOpenAI 异步 embedding/LLM（async 路由）、`X-No-Cache` 冷路径压测；**未做** LangChain/Agent 的异步链（仍线程池包装）、metadata 过滤/混合检索、HNSW、SSE、上传去重唯一约束（下一步）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；
 - 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；单进程同步调用；
 - Agent 目前是单工具（`search_docs`）、无多轮会话状态、无 LangGraph 持久化，仅用于单问；实测一个问题可能触发 1~2 次工具调用（citations 变多、token 更贵）；
 - 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；

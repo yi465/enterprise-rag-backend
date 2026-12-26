@@ -83,12 +83,15 @@ async def main() -> None:
     ap.add_argument("--ramp", type=int, default=10, help="多少秒内逐步加满并发")
     ap.add_argument("--duration", type=int, default=30, help="总时长（秒）")
     ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--no-cache", action="store_true", help="发 X-No-Cache: 1，强制走冷路径（不读/不写缓存）")
     args = ap.parse_args()
 
     url = args.base_url.rstrip("/") + args.endpoint
     queries = load_queries(args.queries)
     weights = [float(q.get("weight", 1)) for q in queries]
     headers = {"X-API-Key": args.api_key}
+    if args.no_cache:
+        headers["X-No-Cache"] = "1"
     stats = {"latencies": [], "codes": {}, "errors": {}, "cached_hits": 0, "uncached": 0}
 
     limits = httpx.Limits(max_connections=args.users + 5, max_keepalive_connections=args.users + 5)

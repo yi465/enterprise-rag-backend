@@ -33,10 +33,8 @@ def test_ask_empty_question_400():
 
 
 def test_ask_answer(monkeypatch):
-    monkeypatch.setattr(
-        qa_api,
-        "answer_question",
-        lambda db, q, top_k=None, min_score=None: {
+    async def fake_answer(db, q, top_k=None, min_score=None):
+        return {
             "answer": "答案 [1]",
             "citations": [
                 {
@@ -50,8 +48,9 @@ def test_ask_answer(monkeypatch):
             ],
             "degraded": False,
             "reason": "ok",
-        },
-    )
+        }
+
+    monkeypatch.setattr(qa_api, "answer_question_async", fake_answer)
     r = client.post("/api/v1/qa/ask", json={"question": "测试问题"}, headers=USER_HEADERS)
     assert r.status_code == 200
     body = r.json()

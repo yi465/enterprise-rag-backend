@@ -2,6 +2,12 @@ services:
   api:
     build: .
     env_file: .env
+    environment:
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      MAX_CONCURRENT_EMBEDDING: ${MAX_CONCURRENT_EMBEDDING:-16}
+      MAX_CONCURRENT_LLM: ${MAX_CONCURRENT_LLM:-8}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${UVICORN_WORKERS:-2}"]
     ports:
       - "8000:8000"

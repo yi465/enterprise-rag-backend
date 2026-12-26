@@ -5,10 +5,11 @@
   v2：在 v1 上明确“先结论后分点 + 引用紧跟句子”
 """
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
-from app.services.embedding import embed_query
-from app.services.llm import chat
+from app.services.embedding import embed_query, embed_query_async
+from app.services.llm import achat, chat
 from app.services.vector_store import search_chunks
 
 SYSTEM_PROMPT_V1 = """你是企业文档问答助手。只能根据【参考资料】回答，不要使用资料以外的知识。
@@ -80,6 +81,47 @@ def answer_question(
 
     content = chat(build_messages(question, hits, version))
     if content is None:  # 模型超时/失败 → 降级：把检索到的资料给用户
+        return {
+            "answer": "模型服务暂时不可用，以下为检索到的相关资料，请参考。",
+            "citations": citations,
+            "degraded": True,
+            "reason": "llm_unavailable",
+        }
+
+    return {
+        "answer": content.strip(),
+        "citations": citations,
+        "degraded": False,
+        "reason": "ok",
+    }
+
+
+async def answer_question_async(
+    db: Session,
+    question: str,
+    top_k: int | None = None,
+    min_score: float | None = None,
+    prompt_version: str | None = None,
+) -> dict:
+    """异步版问答：embedding / LLM 用 async 客户端，DB 查询放线程池，不阻塞事件循环。"""
+    top_k = settings.top_k if top_k is None else top_k
+    min_score = settings.min_score if min_score is None else min_score
+    version = prompt_version or settings.prompt_version
+
+    qvec = await embed_query_async(question)
+    hits = await run_in_threadpool(search_chunks, db, qvec, top_k, min_score)
+    citations = _to_citations(hits)
+
+    if not hits:
+        return {
+            "answer": "根据现有资料无法回答该问题。",
+            "citations": [],
+            "degraded": False,
+            "reason": "no_hit",
+        }
+
+    content = await achat(build_messages(question, hits, version))
+    if content is None:
         return {
             "answer": "模型服务暂时不可用，以下为检索到的相关资料，请参考。",
             "citations": citations,
