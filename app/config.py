@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://rag:rag@postgres:5432/rag"
     redis_url: str = "redis://redis:6379/0"
 
+    # 连接池 / 上游并发（每个 uvicorn worker 各有一份信号量）
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_timeout: int = 30
+    max_concurrent_embedding: int = 16
+    max_concurrent_llm: int = 8
+
     # 接口访问鉴权（演示用静态 key，生产应换成随机强 key）
     api_key: str = "local-dev-key"
     admin_api_key: str = "local-admin-key"

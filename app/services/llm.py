@@ -1,10 +1,15 @@
 """调用 DeepSeek 对话模型：超时 + 重试，失败返回 None（由上层决定降级）。"""
+import threading
 import time
 from functools import lru_cache
 
 from openai import OpenAI
 
 from app.config import settings
+from app.services.timing import measure
+
+# 每个 worker 进程最多同时发 8 个对话请求，避免高并发时上游 429/排队雪崩
+_LLM_SEM = threading.BoundedSemaphore(max(1, settings.max_concurrent_llm))
 
 
 @lru_cache
@@ -26,18 +31,20 @@ def chat(messages: list[dict], max_retries: int = 2) -> str | None:
     except Exception:
         return None
 
-    for attempt in range(max_retries + 1):
-        try:
-            resp = client.chat.completions.create(
-                model=settings.deepseek_model,
-                messages=messages,
-                temperature=0.2,
-                max_tokens=1024,
-            )
-            content = resp.choices[0].message.content
-            return content if content else None
-        except Exception:
-            if attempt == max_retries:
-                return None
-            time.sleep(0.5 * (2**attempt))  # 退避：0.5s、1s
+    with measure("llm_ms"):
+        for attempt in range(max_retries + 1):
+            try:
+                with _LLM_SEM:
+                    resp = client.chat.completions.create(
+                        model=settings.deepseek_model,
+                        messages=messages,
+                        temperature=0.2,
+                        max_tokens=1024,
+                    )
+                content = resp.choices[0].message.content
+                return content if content else None
+            except Exception:
+                if attempt == max_retries:
+                    return None
+                time.sleep(0.5 * (2**attempt))  # 退避：0.5s、1s
     return None

@@ -19,13 +19,14 @@ router = APIRouter(tags=["documents"], dependencies=[Depends(require_api_key)])
 
 
 @router.post("/documents", response_model=DocumentOut)
-async def upload_document(
+def upload_document(
     file: UploadFile = File(...),
     chunk_size: int = Form(default=settings.chunk_size),
     chunk_overlap: int = Form(default=settings.chunk_overlap),
     db: Session = Depends(get_db),
 ):
-    data = await file.read()
+    # 同步路由：整个上传（解析/切块/embedding/DB）放到线程池执行，不会阻塞事件循环
+    data = file.file.read()
     if not data:
         raise HTTPException(status_code=400, detail="空文件")
 

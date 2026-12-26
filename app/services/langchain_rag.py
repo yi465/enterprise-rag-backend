@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.services.embedding import embed_query
 from app.services.rag import SYSTEM_PROMPTS, _to_citations
+from app.services.timing import measure
 from app.services.vector_store import search_chunks
 
 
@@ -83,7 +84,8 @@ def answer_question_langchain(
 
     # 4) 跑 LangChain 链；失败/超时 → 降级返回检索片段
     try:
-        answer = build_chain(version).invoke({"context": context, "question": question})
+        with measure("llm_ms"):
+            answer = build_chain(version).invoke({"context": context, "question": question})
     except Exception:
         return {
             "answer": "模型服务暂时不可用，以下为检索到的相关资料，请参考。",

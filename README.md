@@ -16,6 +16,7 @@ GitHub 仓库：<https://github.com/yi465/enterprise-rag-backend>
 5. **接口鉴权（简单版）**：除 `/healthz` 外，接口需要请求头 `X-API-Key`。普通 key 可上传/查询/检索/问答；管理员 key 才能删除文档——缺少或错误的 key 返回 **401**，普通 key 删除返回 **403**。演示用 key 写在 `.env` 的 `API_KEY` / `ADMIN_API_KEY`，生产要换成随机强 key。
 6. **缓存与限流**：Redis 缓存 `/retrieve`、`/qa/ask` 的结果（key 含问题、参数、engine、Prompt 版本和**文档版本号**；TTL 300s；上传/删除文档会让版本号 +1，旧缓存自动失效；`degraded` 降级回答不缓存）；按 API Key + 接口做固定窗口限流（普通 key：`/retrieve` 300 次/分、`/qa/ask` 60 次/分；管理员 key 默认豁免），超限返回 **429 + Retry-After**；Redis 不可用时 5 秒熔断 + 自动放行，不影响接口返回。
 7. **工程化**：Docker Compose 一键启动（api / postgres / redis）；pytest 单测与接口测试（mock 掉模型调用）；本 README。
+8. **可观测性**：每个响应带 `X-Request-ID`、`Server-Timing: embed;dur=…, search;dur=…, llm;dur=…`，并输出 JSON 日志（含 total_ms 与各阶段毫秒）；uvicorn 默认 2 个 worker；每个 worker 的 DB 连接池 `pool_size=5/max_overflow=10`、上游信号量 embedding 16 / LLM 8；上传接口改为同步路由（线程池执行，避免同步 embedding 阻塞事件循环）。
 
 > 说明：原计划里的 LangChain 问答链、Tool Calling Agent、Redis 缓存与限流均已实现；异步客户端/并发控制/队列属于下一步。
 
@@ -62,6 +63,7 @@ enterprise-rag-backend/
 │       ├── rag.py              # 原生 SDK 版 Prompt 组装 + 问答 + 降级
 │       ├── langchain_rag.py    # LangChain LCEL 版问答链（engine=langchain）
 │       ├── langchain_agent.py  # LangChain Tool Calling Agent（engine=agent，最多 3 步）
+│       ├── timing.py           # 请求阶段耗时（embed/search/llm）收集
 ├── scripts/eval.py             # 离线评测
 ├── scripts/langchain_demo.py   # LangChain 最小示例（逐行注释）
 ├── scripts/load_test.py        # 轻量压测（asyncio + httpx）
@@ -251,10 +253,17 @@ docker compose cp api:/app/eval/report_v2.json eval/report_v2.json
 - 故障演练：停掉 Redis 时 `/retrieve` 仍返回 200（熔断+放行），首次 Redis 故障请求从 **14.5s 降到 4.2s**（原因是 Docker 内 DNS 解析失败每次约 3.3s，一次请求曾有 4 次 Redis 调用；加 5 秒熔断后只付一次）；Redis 无持久化卷，重启后缓存清零（可接受，缓存只是加速层）；
 - 限流用固定窗口（窗口边界可能有 2 倍瞬时突发），生产可换滑动窗口/令牌桶；管理员 key 豁免只是为了内部压测，不代表安全策略完整。
 
+### 可观测性与并发（2026-12-26，第 2 步）
+
+- **请求 ID + 阶段耗时**：每个响应带 `X-Request-ID`、`Server-Timing`（embed/search/llm 毫秒），同时打一行 JSON 日志；实测 `/qa/ask`（langchain）`embed=188.7ms / search=49.2ms / llm=1114.5ms`（总 1362ms，**LLM 占 82%**），`/retrieve` `embed=556.7ms / search=53.4ms`；
+- **并发配置**：uvicorn 默认 `--workers 2`（可用 `UVICORN_WORKERS` 覆盖）；每 worker 连接池 `pool_size=5 / max_overflow=10`、信号量 `embedding=16 / llm=8`；上传接口改为同步路由，整段（解析/切块/embedding/DB）在线程池跑，不再阻塞事件循环；
+- **2 worker 缓存压测**（admin key、20 用户 60s、`/retrieve`，`eval/load_cache_retrieve_2w.json`）：6224 请求、QPS 103.5、P95 421.3ms、P99 618.7ms、缓存命中 95.0%；对比单 worker 缓存（6973/QPS 116.1/P95 364.1ms）**热点命中路径没有提升、反而略降约 10%** —— 说明缓存命中路径不是 worker 瓶颈（增加 worker 同时带来连接/调度/观测开销）；worker 与信号量的价值要在缓存未命中、上传、LLM 重活路径上验证；
+- **未做**：async OpenAI / httpx 客户端、冷缓存/高并发 LLM 压测（下一步做）。
+
 ## 测试
 
 ```powershell
-docker compose exec api pytest -q    # 预期 30 passed
+docker compose exec api pytest -q    # 预期 33 passed
 ```
 
 - `tests/test_chunker.py`：切块（空文本、长度上限、重叠、非法参数）、标题提取与 chunk 标题注入
@@ -263,6 +272,7 @@ docker compose exec api pytest -q    # 预期 30 passed
 - `tests/test_langchain_rag.py`：LangChain 链的拒答 / 正常回答（假模型）/ 模型失败降级
 - `tests/test_langchain_agent.py`：Agent 调工具后回答 / 不调工具拒答 / 超步数降级 / 模型失败降级（假模型）
 - `tests/test_cache_and_rate_limit.py`：缓存 key、`/retrieve` 缓存命中、degraded 不缓存、429 限流、Redis 熔断（都用假 Redis，不依赖真实 Redis）
+- `tests/test_observability.py`：X-Request-ID、阶段耗时收集、`/retrieve` 返回 `Server-Timing`
 
 ## 主要设计取舍
 
@@ -280,9 +290,9 @@ docker compose exec api pytest -q    # 预期 30 passed
 
 - 中规模 300 文档 / 300 题：chunk 注入标题后 hit 99.6%、keyword 97.7%、拒答 100%、Bad Case 6（1 条检索未命中 + 5 条命中但关键词失败，多为同实体多制度/多版本混入 Top5 冲突）；下一步可做 metadata 过滤、混合检索/Rerank；
 - 阈值 0.35 偏松（拒答题仍会召回片段，靠 Prompt 兜住）；未做 Rerank / 混合检索；
-- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；未做异步客户端/并发控制/队列/多 worker/连接池（下一步）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；
+- 已做 Redis 缓存 + 固定窗口限流（普通 key `/retrieve` 300/分、`/qa/ask` 60/分，admin 豁免）；已做阶段耗时（Server-Timing + JSON 日志）、2 worker、DB 连接池、上游信号量、上传线程池修复；**未做** async OpenAI/httpx 客户端与冷缓存高并发基准（下一步）；固定窗口窗口边界可能瞬时 2 倍突发；Redis 无持久化卷、故障时首个请求仍有 ~3–4s DNS 超时（已用 5s 熔断压低）；
 - 鉴权是简单的静态 API Key（演示用），没有用户注册/登录/JWT；单进程同步调用；
 - Agent 目前是单工具（`search_docs`）、无多轮会话状态、无 LangGraph 持久化，仅用于单问；实测一个问题可能触发 1~2 次工具调用（citations 变多、token 更贵）；
 - 重复上传去重在极端并发下没有数据库唯一约束兜底（理论上可能并发重复入库）；
 - 900 chunks 仍是顺序扫描；更大数据量可加 HNSW / IVFFlat；
-- `/qa/ask` 随机问题缓存命中很低（4.5%）：缓存只对重复/热点问题有效，不重复的问题仍要走 embedding + LLM。
+- `/qa/ask` 随机问题缓存命中很低（4.5%）：缓存只对重复/热点问题有效，不重复的问题仍要走 embedding + LLM；

@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.embedding import embed_query
+from app.services.timing import measure
 from app.services.vector_store import search_chunks
 
 MAX_STEPS = 3  # 最多调用模型 3 次（检索一次 + 回答一次 + 1 次纠错余量）
@@ -133,7 +134,8 @@ def answer_question_agent(
     for _ in range(MAX_STEPS):
         steps += 1
         try:
-            ai: AIMessage = llm.invoke(messages)  # 调一次模型
+            with measure("llm_ms"):
+                ai: AIMessage = llm.invoke(messages)  # 调一次模型
         except Exception:
             return _degrade(state, steps, tool_calls_log)
 
