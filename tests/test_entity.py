@@ -7,6 +7,9 @@ def test_extract_entity():
     assert extract_entity("在福州分公司，新员工试用期一般为几个月？") == "福州分公司"
     assert extract_entity("在华东研发中心，出差住宿标准是多少？") == "华东研发中心"
     assert extract_entity("在乌鲁木齐分公司，密码多久换一次？") == "乌鲁木齐分公司"
+    # Agent 改写后的 query 可能不带“在”字，也要能抽出来
+    assert extract_entity("福州分公司 密码多久更换一次") == "福州分公司"
+    assert extract_entity("香港分公司 出差住宿标准") == "香港分公司"
     assert extract_entity("一线城市出差住宿标准是多少？") is None
     assert extract_entity("") is None
     assert extract_entity("我们在福州分公司开会") == "福州分公司"
